@@ -2,6 +2,7 @@ pub mod chat;
 pub mod chatcmd;
 pub mod config;
 pub mod host;
+pub mod keyheld;
 pub mod netlost;
 pub mod nui_profile;
 pub mod playback;
@@ -26,6 +27,10 @@ pub use config::{
 pub use host::{
     console_spec, setting_spec, ConsoleKind, ConsoleSettings, ConsoleSpec, Host, HostAction, HostEnv, PlayerState,
     RangePlayer, SettingKind, SettingSpec, Tone, CONSOLE_SPECS, SETTINGS,
+};
+pub use keyheld::{
+    down as key_down, motion as key_motion, movement_index, steady as key_steady, Motion as KeyMotion,
+    MotionFrame as KeyMotionFrame, Movement as KeyMovement, MOVEMENT_COUNT, MOVEMENT_KEYS,
 };
 pub use netlost::{LostBox, Out as NetLostOut, Watch as NetLostWatch, DROPPED_SHOW_MS};
 pub use nui_profile::{
