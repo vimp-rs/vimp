@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 [dependencies]
 vimp-net = { path = "../net" }
 vimp-proto = { path = "../proto" }
+vimp-ui = { path = "../ui" }
 vimp-wire = { path = "../wire" }
 
 [dev-dependencies]

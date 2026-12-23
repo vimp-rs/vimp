@@ -1,4 +1,5 @@
 pub mod draw;
+pub mod line;
 pub mod metrics;
 pub mod palette;
 pub mod state;
@@ -6,6 +7,7 @@ pub mod text;
 pub mod widgets;
 
 pub use draw::{lean, DrawList, DrawOp, Painter, Viewport};
+pub use line::{char_count, clean_paste, History, LineEdit};
 pub use metrics::{measure, plain_measure, ApproxMetrics, Metrics};
 pub use palette::{Align, Color, Font, TextStyle, Theme};
 pub use state::{UiSettings, UiState};

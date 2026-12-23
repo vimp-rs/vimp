@@ -70,6 +70,63 @@ pub fn on_off(v: &str) -> i32 {
     }
 }
 
+pub const ROWS_SHOWN: usize = 14;
+pub const LOCAL_REFRESH_MS: u64 = 500;
+pub const ASK_INTERVAL_MS: u64 = 1000;
+pub const ANSWER_WAIT_MS: u64 = 4000;
+
+pub fn local_empty(running: bool) -> &'static str {
+    if running {
+        "measuring..."
+    } else {
+        "no resources running"
+    }
+}
+
+pub fn server_empty(in_server: bool, status: Option<u8>, first_ask: Option<u64>, now: u64) -> &'static str {
+    if !in_server {
+        return "not in a server";
+    }
+    match status {
+        Some(vimp_proto::blob::RESMON_DENIED) => "only for its admins (command.resmon)",
+        Some(vimp_proto::blob::RESMON_NO_SCRIPTS) => "it runs no scripts",
+        Some(_) => "no resources running",
+        None => {
+            if first_ask.is_some_and(|at| now.saturating_sub(at) > ANSWER_WAIT_MS) {
+                "no answer: an older server"
+            } else {
+                "asking..."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableSummary {
+    pub total_ms: f32,
+    pub total_kb: u64,
+    pub total: usize,
+    pub shown: usize,
+    pub label: String,
+}
+
+pub fn summarize(rows: &[Row]) -> TableSummary {
+    let mut ms = 0.0f32;
+    let mut kb = 0u64;
+    for row in rows {
+        ms += row.ms;
+        kb += u64::from(row.kb);
+    }
+    let total = rows.len();
+    let shown = total.min(ROWS_SHOWN);
+    let label = if total > ROWS_SHOWN {
+        format!("{total} resource(s) (the 14 busiest shown)")
+    } else {
+        format!("{total} resource(s)")
+    };
+    TableSummary { total_ms: ms, total_kb: kb, total, shown, label }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ResmonState {
     pub on: bool,
@@ -79,6 +136,7 @@ pub struct ResmonState {
     pub answer_at: Option<u64>,
     asked_at: Option<u64>,
     first_ask: Option<u64>,
+    mine_at: Option<u64>,
 }
 
 impl ResmonState {
@@ -111,6 +169,7 @@ impl ResmonState {
         self.answer_at = None;
         self.asked_at = None;
         self.first_ask = None;
+        self.mine_at = None;
         if self.on {
             "resmon: on (resmon again: off)"
         } else {
@@ -127,11 +186,22 @@ impl ResmonState {
         self.first_ask
     }
 
+    pub fn local_due(&mut self, now: u64) -> bool {
+        if !self.on {
+            return false;
+        }
+        if self.mine_at.is_some_and(|last| now.saturating_sub(last) < LOCAL_REFRESH_MS) {
+            return false;
+        }
+        self.mine_at = Some(now);
+        true
+    }
+
     pub fn step(&mut self, now: u64) -> bool {
         if !self.on {
             return false;
         }
-        if self.asked_at.is_some_and(|last| now.saturating_sub(last) < 1000) {
+        if self.asked_at.is_some_and(|last| now.saturating_sub(last) < ASK_INTERVAL_MS) {
             return false;
         }
         self.asked_at = Some(now);
@@ -213,6 +283,48 @@ mod tests {
         assert_eq!(on_off("off"), 0);
         assert_eq!(on_off("NO"), 0);
         assert_eq!(on_off("2"), -1);
+    }
+
+    #[test]
+    fn empty_texts_and_table_summary_follow_resmon_panel_rules() {
+        assert_eq!(local_empty(true), "measuring...");
+        assert_eq!(local_empty(false), "no resources running");
+        assert_eq!(server_empty(false, None, Some(100), 9000), "not in a server");
+        assert_eq!(server_empty(true, Some(blob::RESMON_DENIED), None, 0), "only for its admins (command.resmon)");
+        assert_eq!(server_empty(true, Some(blob::RESMON_NO_SCRIPTS), None, 0), "it runs no scripts");
+        assert_eq!(server_empty(true, Some(blob::RESMON_OK), None, 0), "no resources running");
+        assert_eq!(server_empty(true, None, None, 0), "asking...");
+        assert_eq!(server_empty(true, None, Some(1000), 5000), "asking...");
+        assert_eq!(server_empty(true, None, Some(1000), 5001), "no answer: an older server");
+        let mut rows: Vec<Row> = (0..16)
+            .map(|i| Row { name: format!("r{i:02}"), ms: 0.5, peak_ms: 1.0, kb: 1024 })
+            .collect();
+        sort_rows(&mut rows);
+        let s = summarize(&rows);
+        assert_eq!(s.total, 16);
+        assert_eq!(s.shown, 14);
+        assert!((s.total_ms - 8.0).abs() < 1e-4);
+        assert_eq!(s.total_kb, 16 * 1024);
+        assert_eq!(s.label, "16 resource(s) (the 14 busiest shown)");
+        let small = summarize(&rows[..3]);
+        assert_eq!(small.label, "3 resource(s)");
+        assert_eq!(small.shown, 3);
+    }
+
+    #[test]
+    fn local_usage_refreshes_every_half_second_only_while_on() {
+        let mut state = ResmonState::default();
+        assert!(!state.local_due(0));
+        state.on = true;
+        assert!(state.local_due(100));
+        assert!(!state.local_due(599));
+        assert!(state.local_due(600));
+        assert!(!state.local_due(1000));
+        assert!(state.local_due(1100));
+        state.command(Some("0"));
+        assert!(!state.local_due(5000));
+        state.command(Some("1"));
+        assert!(state.local_due(5000));
     }
 
     #[test]

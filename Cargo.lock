@@ -2291,6 +2291,7 @@ dependencies = [
  "vimp-net",
  "vimp-proto",
  "vimp-server",
+ "vimp-ui",
  "vimp-wire",
 ]
 
