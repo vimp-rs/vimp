@@ -25,6 +25,7 @@ pub mod server_endpoint;
 pub mod serverkeys;
 pub mod serverlist;
 pub mod serverui;
+pub mod settings;
 pub mod syncrates;
 pub mod taskgate;
 pub mod transport;
@@ -92,6 +93,7 @@ pub use serverkeys::{
     choose as choose_server_key, derive as derive_server_key, hmac as server_key_hmac, listed as server_listed,
     normalize as normalize_server, Choice as ServerKeyChoice,
 };
+pub use settings::{atof_prefix, index_of as choice_index, next_page as next_menu_page, set_key, write_key, TITLES as MENU_TITLES};
 pub use syncrates::{
     due as sync_due, list as sync_rate_list, number as sync_rate_number, read as read_sync_rates, Rates as SyncRates,
     Spec as SyncRateSpec, KINDS as SYNC_RATE_KINDS,
