@@ -60,6 +60,10 @@ pub struct Client {
     pub global_blips: bool,
     /// Unreliable position chunks received for global player blips.
     pub global_blip_packets: Vec<Msg>,
+    /// Voice frames from others: (from, seq, range, Opus data).
+    pub voice_frames: Vec<(u16, u16, f32, Vec<u8>)>,
+    /// What the server said became of our voice: (seq, heard_by, flags).
+    pub voice_acks: Vec<(u16, u16, u8)>,
     /// Vehicles the server handed to me (or kept with me): net -> epoch. Their MOVEs carry the epoch.
     pub driving: BTreeMap<u16, u16>,
     /// Every vehicle's owner as the server last said: net -> (owner, epoch).
@@ -123,6 +127,8 @@ impl Client {
             vehicles: false,
             global_blips: false,
             global_blip_packets: Vec::new(),
+            voice_frames: Vec::new(),
+            voice_acks: Vec::new(),
             driving: BTreeMap::new(),
             owners: BTreeMap::new(),
             seats: BTreeMap::new(),
@@ -284,6 +290,8 @@ impl Client {
                 }
             }
             m @ Msg::GlobalBlips { .. } => self.global_blip_packets.push(m),
+            Msg::VoiceFrom { from, seq, range, data } => self.voice_frames.push((from, seq, range, data)),
+            Msg::VoiceAck { seq, heard_by, flags } => self.voice_acks.push((seq, heard_by, flags)),
             _ => {}
         }
     }
@@ -456,6 +464,40 @@ impl Client {
     }
 
     /// A blob to the server (HELLO_SCRIPTS, a script event), reliably and in order.
+    pub fn take_voice_frames(&mut self) -> Vec<(u16, u16, f32, Vec<u8>)> {
+        std::mem::take(&mut self.voice_frames)
+    }
+
+    pub fn take_voice_acks(&mut self) -> Vec<(u16, u16, u8)> {
+        std::mem::take(&mut self.voice_acks)
+    }
+
+    pub fn queue_voice_state(&mut self, channel: i32, listens: Vec<i32>) -> bool {
+        if self.id.is_none() {
+            return false;
+        }
+        let msg = Msg::VoiceState { channel, listens };
+        self.emit(msg.encode());
+        true
+    }
+
+    pub fn queue_voice(
+        &mut self,
+        seq: u16,
+        flags: u8,
+        range: f32,
+        channels: Vec<i32>,
+        players: Vec<u16>,
+        data: Vec<u8>,
+    ) -> bool {
+        if self.id.is_none() {
+            return false;
+        }
+        let msg = Msg::Voice { seq, flags, range, channels, players, data };
+        self.emit(msg.encode());
+        true
+    }
+
     pub fn send_blob(&mut self, kind: u8, body: &[u8]) {
         for it in blob::split(kind, body) {
             self.tx.push(it);
@@ -579,5 +621,39 @@ mod baseline_tests {
         }
         assert_eq!(client.remotes[&net].timeline.len(), 1);
         assert_eq!(client.remotes[&net].timeline.nth(0), Some((1, pose(4.0))));
+    }
+
+    #[test]
+    fn voice_messages_queue_and_arrive_on_the_stock_protocol() {
+        let mut client = Client::new("voice");
+        let session = client.session;
+        let welcome = Msg::welcome_with_session(7, 20, 1000, session);
+        client.on_datagram(&welcome, 0);
+        assert_eq!(client.id, Some(7));
+        assert!(client.queue_voice_state(5, vec![5, 6]));
+        assert!(client.queue_voice(9, 1, 20.0, vec![5], vec![2], vec![1, 2, 3]));
+        let out = client.tick(10);
+        assert!(out.iter().any(|d| matches!(
+            Msg::decode(d),
+            Some(Msg::VoiceState { channel: 5, listens }) if listens == vec![5, 6]
+        )));
+        assert!(out.iter().any(|d| matches!(
+            Msg::decode(d),
+            Some(Msg::Voice { seq: 9, flags: 1, range, channels, players, data })
+                if (range - 20.0).abs() < 1e-6 && channels == vec![5] && players == vec![2] && data == vec![1, 2, 3]
+        )));
+        client.on_datagram(&Msg::VoiceFrom { from: 2, seq: 3, range: 12.0, data: vec![9, 8] }.encode(), 20);
+        client.on_datagram(&Msg::VoiceAck { seq: 9, heard_by: 2, flags: 1 }.encode(), 21);
+        assert_eq!(client.take_voice_frames(), vec![(2, 3, 12.0, vec![9, 8])]);
+        assert_eq!(client.take_voice_acks(), vec![(9, 2, 1)]);
+        assert!(client.take_voice_frames().is_empty());
+        assert!(client.take_voice_acks().is_empty());
+    }
+
+    #[test]
+    fn voice_is_not_queued_before_the_welcome() {
+        let mut client = Client::new("voice");
+        assert!(!client.queue_voice_state(1, vec![]));
+        assert!(!client.queue_voice(1, 0, 10.0, vec![], vec![], vec![1]));
     }
 }

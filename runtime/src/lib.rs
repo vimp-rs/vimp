@@ -11,6 +11,7 @@ pub mod roster;
 pub mod runtime;
 pub mod serverui;
 pub mod transport;
+pub mod voice;
 pub mod world;
 
 pub use chat::{

@@ -14,12 +14,13 @@ use crate::present::{self, PresentHost};
 use crate::providers::GameEnv;
 use crate::schedule::ThreadElection;
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use vimp_client::voice::{self, FrameContext, Mode, Scripted};
 use vimp_client::{ChatKey, ChatMods, ClientOptions, HostEnv, Profiler, RuntimeConfig};
 use vimp_present::{Mods, TextMetrics};
 use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
@@ -80,6 +81,7 @@ pub struct App {
     pub invoker: Mutex<Invoker>,
     pub pause: Mutex<crate::pause::Keeper>,
     pub profiler: Mutex<Profiler>,
+    pub voice: VoiceHost,
     pub scripts: ScriptRegistry,
     pub overlay: Mutex<OverlayState>,
     pub block: BlockState,
@@ -106,6 +108,239 @@ pub struct App {
     pub present: Mutex<PresentHost>,
 }
 
+pub struct VoiceHost {
+    pub core: Arc<voice::Core>,
+    pub scripted: Mutex<Scripted>,
+    pub on: AtomicBool,
+    used_said: AtomicBool,
+    sent: Mutex<VoiceSent>,
+}
+
+#[derive(Default)]
+struct VoiceSent {
+    channel: i32,
+    listens: Vec<i32>,
+    state_at: u64,
+    last_log: u64,
+    applied: Option<AppliedVoice>,
+}
+
+#[derive(Clone, PartialEq)]
+struct AppliedVoice {
+    mode: Mode,
+    input: String,
+    output: String,
+    fake: bool,
+    vad: f32,
+}
+
+impl VoiceHost {
+    pub fn new() -> VoiceHost {
+        VoiceHost {
+            core: Arc::new(voice::Core::new()),
+            scripted: Mutex::new(Scripted::default()),
+            on: AtomicBool::new(false),
+            used_said: AtomicBool::new(false),
+            sent: Mutex::new(VoiceSent::default()),
+        }
+    }
+
+    pub fn apply_scripted(&self, voice: &voice::ScriptVoice) {
+        self.scripted.lock().unwrap().apply(voice);
+    }
+
+    pub fn stop_scripted(&self) {
+        self.scripted.lock().unwrap().deactivate();
+    }
+
+    pub fn state(&self, cfg: &RuntimeConfig, now: u64) -> voice::State {
+        let sc = self.scripted.lock().unwrap();
+        let key = vimp_ui::key_ini_name(cfg.voice_key_vk);
+        self.core.state(self.on.load(Ordering::Relaxed), cfg.voice_mode, &key, sc.muted, now)
+    }
+
+    pub fn talking(&self, id: i32, my_id: i32, now: u64) -> bool {
+        if id == my_id {
+            self.core.self_talking(now)
+        } else {
+            id >= 0 && self.core.talking(id as u16, now)
+        }
+    }
+}
+
+fn applied_voice(cfg: &RuntimeConfig) -> AppliedVoice {
+    AppliedVoice {
+        mode: cfg.voice_mode,
+        input: cfg.voice_input_device.clone(),
+        output: cfg.voice_output_device.clone(),
+        fake: cfg.voice_test_tone,
+        vad: cfg.voice_vad,
+    }
+}
+
+fn voice_live_settings(app: &App, cfg: &RuntimeConfig) {
+    let next = applied_voice(cfg);
+    let mut sent = app.voice.sent.lock().unwrap();
+    if sent.applied.as_ref() == Some(&next) {
+        return;
+    }
+    let prev = sent.applied.replace(next.clone());
+    drop(sent);
+    let core = &app.voice.core;
+    core.set_vad_level(cfg.voice_vad);
+    core.set_fake_mic(cfg.voice_test_tone);
+    core.set_devices(&cfg.voice_input_device, &cfg.voice_output_device);
+    let listen = cfg.voice_mode == Mode::Listen;
+    let listen_changed = prev.as_ref().is_some_and(|p| (p.mode == Mode::Listen) != listen);
+    if listen_changed {
+        core.set_listen_only(listen);
+    }
+    core.set_open_mic(cfg.voice_mode == Mode::Open);
+    core.set_volume(cfg.voice_volume);
+    core.set_mic_gain(cfg.mic_gain);
+    let restart = prev.as_ref().is_some_and(|p| {
+        p.input != next.input || p.output != next.output || p.fake != next.fake || (p.mode == Mode::Listen) != listen
+    });
+    if restart {
+        voice::restart_devices();
+    }
+}
+
+fn voice_follow(app: &App, cfg: &RuntimeConfig, joined: bool) {
+    let used = joined && app.voice.scripted.lock().map(|s| s.active).unwrap_or(false);
+    if used != app.voice.used_said.swap(used, Ordering::Relaxed) {
+        crate::logf!(
+            "voice: {}",
+            if used {
+                "a resource of this server uses voice chat"
+            } else {
+                "no resource uses voice chat now"
+            }
+        );
+    }
+    let want = cfg.voice && used;
+    let on = app.voice.on.load(Ordering::Relaxed);
+    if want && !on {
+        let core = &app.voice.core;
+        core.set_open_mic(cfg.voice_mode == Mode::Open);
+        core.set_listen_only(cfg.voice_mode == Mode::Listen);
+        core.set_vad_level(cfg.voice_vad);
+        core.set_volume(cfg.voice_volume);
+        core.set_mic_gain(cfg.mic_gain);
+        core.set_fake_mic(cfg.voice_test_tone);
+        core.set_devices(&cfg.voice_input_device, &cfg.voice_output_device);
+        app.voice.sent.lock().unwrap().applied = Some(applied_voice(cfg));
+        let logger: voice::Logger = Arc::new(|line: &str| crate::logf!("{line}"));
+        let started = voice::start_devices(app.voice.core.clone(), logger);
+        app.voice.on.store(started, Ordering::Relaxed);
+        crate::logf!(
+            "voice: on for a resource of this server ({}, key 0x{:02X})",
+            cfg.voice_mode.name(),
+            cfg.voice_key_vk
+        );
+    } else if !want && on {
+        voice::stop_devices();
+        app.voice.on.store(false, Ordering::Relaxed);
+        crate::logf!("voice: off (microphone and speakers closed)");
+    } else if want && on {
+        voice_live_settings(app, cfg);
+    }
+}
+
+fn voice_pump(
+    app: &App,
+    client: &mut ClientShell,
+    now: u64,
+    focused: bool,
+    key_down: bool,
+    me_pos: Option<[f32; 3]>,
+    yaw: f32,
+    remotes: &BTreeMap<u16, [f32; 3]>,
+) {
+    let runtime = client.link.runtime_mut();
+    voice_follow(app, &runtime.config, runtime.player_id().is_some());
+    let core = &app.voice.core;
+    for (from, seq, range, data) in runtime.net_mut().take_voice_frames() {
+        core.on_from(from, seq, range, &data, now);
+    }
+    for (seq, heard_by, flags) in runtime.net_mut().take_voice_acks() {
+        core.on_ack(seq, heard_by, flags, now);
+    }
+    if app.voice.on.load(Ordering::Relaxed) {
+        let sc = app.voice.scripted.lock().unwrap().clone();
+        let cfg = &runtime.config;
+        let ctx = FrameContext {
+            on: true,
+            now,
+            focused,
+            key_down,
+            voice_enabled: cfg.voice,
+            mode: cfg.voice_mode,
+            volume: cfg.voice_volume,
+            mic_gain: cfg.mic_gain,
+            test_tone: cfg.voice_test_tone,
+            scripted: &sc,
+            me_pos,
+            yaw_rad: yaw,
+            remotes,
+        };
+        core.frame(&ctx);
+        let joined = runtime.player_id().is_some();
+        let mut state_out = None;
+        let mut log_line = None;
+        {
+            let mut sent = app.voice.sent.lock().unwrap();
+            if joined
+                && (sc.channel != sent.channel
+                    || sc.listens != sent.listens
+                    || now.saturating_sub(sent.state_at) > 1000)
+            {
+                let listens: Vec<i32> = sc.listens.iter().take(voice::MAX_TARGETS).copied().collect();
+                state_out = Some((sc.channel, listens));
+                sent.channel = sc.channel;
+                sent.listens = sc.listens.clone();
+                sent.state_at = now;
+            }
+            if now.saturating_sub(sent.last_log) >= 10_000 {
+                sent.last_log = now;
+                let mut who = String::new();
+                for (id, _) in core.speakers() {
+                    who.push(' ');
+                    who.push_str(&id.to_string());
+                    if core.talking(id, now) {
+                        who.push_str("(talking)");
+                    }
+                }
+                log_line = Some(format!(
+                    "voice: mic {:.4}, sent {}, played {}, made up {}, {}, speakers:{}",
+                    core.mic_level(),
+                    core.frames_sent(),
+                    core.frames_played(),
+                    core.frames_lost(),
+                    if sc.active && sc.has_target { "script route" } else { "proximity" },
+                    if who.is_empty() { " none".to_string() } else { who }
+                ));
+            }
+        }
+        if let Some((channel, listens)) = state_out {
+            let _ = runtime.net_mut().queue_voice_state(channel, listens);
+        }
+        if let Some(line) = log_line {
+            crate::logf!("{line}");
+        }
+    }
+    for frame in core.take_outgoing() {
+        let _ = runtime.net_mut().queue_voice(
+            frame.seq,
+            frame.flags,
+            frame.range,
+            frame.channels,
+            frame.players,
+            frame.data,
+        );
+    }
+}
+
 static APP: OnceLock<App> = OnceLock::new();
 
 pub fn app() -> &'static App {
@@ -120,6 +355,7 @@ pub fn app() -> &'static App {
             invoker: Mutex::new(Invoker::new(None)),
             pause: Mutex::new(crate::pause::Keeper::default()),
             profiler: Mutex::new(Profiler::new()),
+            voice: VoiceHost::new(),
             scripts: ScriptRegistry::new(),
             overlay: Mutex::new(OverlayState::new()),
             block: BlockState::new(),
@@ -436,7 +672,8 @@ fn tick_guarded(info: TickInfo) {
             &app.invoker,
         )
         .with_pause(&app.pause)
-        .with_profiler(&app.profiler, running);
+        .with_profiler(&app.profiler, running)
+        .with_voice(&app.voice.core, &app.voice.on, now);
         {
             let my_id = client
                 .link
@@ -461,6 +698,31 @@ fn tick_guarded(info: TickInfo) {
                 game_build,
                 now,
                 &mut log,
+            );
+        }
+        {
+            let focused = crate::input::game_focused();
+            let key_vk = client.link.runtime().config.voice_key_vk;
+            let key_down = crate::input::raw_key_state(key_vk) < 0;
+            let me_pos = env.player().map(|p| p.pos);
+            let yaw = env.camera().map(|cam| cam.rot[2]).unwrap_or(0.0);
+            let remotes: BTreeMap<u16, [f32; 3]> = client
+                .link
+                .runtime()
+                .world()
+                .players()
+                .filter(|player| player.spawned())
+                .filter_map(|player| player.last_pose().map(|pose| (player.net, pose.pos)))
+                .collect();
+            voice_pump(
+                app,
+                &mut client,
+                now,
+                focused,
+                key_down,
+                me_pos,
+                yaw,
+                &remotes,
             );
         }
         let outcome = client.step(now, &mut env);

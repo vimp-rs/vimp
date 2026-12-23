@@ -518,6 +518,89 @@ impl ClientCore {
         }
     }
 
+    pub fn take_voice_frames(&mut self) -> Vec<(u16, u16, f32, Vec<u8>)> {
+        match &mut self.state {
+            State::V3(v3) => v3
+                .take_voice_frames()
+                .into_iter()
+                .map(|frame| (frame.from, frame.seq, frame.range, frame.data))
+                .collect(),
+            State::Legacy(legacy) => legacy.take_voice_frames(),
+            State::Probing | State::Refused { .. } => Vec::new(),
+        }
+    }
+
+    pub fn take_voice_acks(&mut self) -> Vec<(u16, u16, u8)> {
+        match &mut self.state {
+            State::V3(v3) => v3
+                .take_voice_acks()
+                .into_iter()
+                .map(|ack| (ack.seq, ack.heard_by, ack.flags))
+                .collect(),
+            State::Legacy(legacy) => legacy.take_voice_acks(),
+            State::Probing | State::Refused { .. } => Vec::new(),
+        }
+    }
+
+    pub fn queue_voice_state(&mut self, channel: i32, listens: Vec<i32>) -> Result<(), SendError> {
+        if self.is_closed() {
+            return Err(SendError::NotConnected);
+        }
+        match &mut self.state {
+            State::V3(v3) => {
+                if v3.features() & FEATURE_GAMEPLAY_V3 == 0 {
+                    return Err(SendError::Unsupported);
+                }
+                v3.queue_voice_state(channel, listens).map_err(|_| SendError::Unsupported)
+            }
+            State::Legacy(legacy) => {
+                if legacy.id.is_none() {
+                    return Err(SendError::NotConnected);
+                }
+                if legacy.queue_voice_state(channel, listens) {
+                    Ok(())
+                } else {
+                    Err(SendError::NotConnected)
+                }
+            }
+            State::Probing | State::Refused { .. } => Err(SendError::NotConnected),
+        }
+    }
+
+    pub fn queue_voice(
+        &mut self,
+        seq: u16,
+        flags: u8,
+        range: f32,
+        channels: Vec<i32>,
+        players: Vec<u16>,
+        data: Vec<u8>,
+    ) -> Result<(), SendError> {
+        if self.is_closed() {
+            return Err(SendError::NotConnected);
+        }
+        match &mut self.state {
+            State::V3(v3) => {
+                if v3.features() & FEATURE_GAMEPLAY_V3 == 0 {
+                    return Err(SendError::Unsupported);
+                }
+                v3.queue_voice(&Voice { seq, flags, range, channels, players, data })
+                    .map_err(|_| SendError::Unsupported)
+            }
+            State::Legacy(legacy) => {
+                if legacy.id.is_none() {
+                    return Err(SendError::NotConnected);
+                }
+                if legacy.queue_voice(seq, flags, range, channels, players, data) {
+                    Ok(())
+                } else {
+                    Err(SendError::NotConnected)
+                }
+            }
+            State::Probing | State::Refused { .. } => Err(SendError::NotConnected),
+        }
+    }
+
     pub fn take_v3_global_blips(&mut self) -> Vec<GlobalBlips> {
         match &mut self.state {
             State::V3(v3) => v3.take_global_blips(),
@@ -1042,7 +1125,30 @@ mod tests {
     }
 
     #[test]
-    fn v3_voice_and_global_blips_roundtrip_on_the_client() {
+    fn legacy_client_queues_and_receives_voice_frames() {
+        let mut client = ClientCore::new(config(888));
+        client.tick(0);
+        let welcome = Msg::welcome_with_session(4, 20, 5000, 888);
+        assert!(client.on_datagram(&welcome, 5));
+        assert!(client.is_legacy());
+        assert_eq!(client.queue_voice_state(5, vec![7, 8]), Ok(()));
+        assert_eq!(client.queue_voice(9, 1, 20.0, vec![5], vec![2], vec![0xFC; 32]), Ok(()));
+        let out = client.tick(10);
+        assert!(out.iter().all(|d| WireKind::classify(d) == Some(WireKind::Legacy)));
+        assert!(out.iter().any(|d| matches!(Msg::decode(d), Some(Msg::VoiceState { channel: 5, .. }))));
+        assert!(out.iter().any(|d| matches!(Msg::decode(d), Some(Msg::Voice { seq: 9, flags: 1, .. }))));
+        let from = Msg::VoiceFrom { from: 2, seq: 3, range: 12.0, data: vec![1, 2, 3] }.encode();
+        let ack = Msg::VoiceAck { seq: 9, heard_by: 2, flags: 1 }.encode();
+        assert!(client.on_datagram(&from, 20));
+        assert!(client.on_datagram(&ack, 21));
+        assert_eq!(client.take_voice_frames(), vec![(2, 3, 12.0, vec![1, 2, 3])]);
+        assert_eq!(client.take_voice_acks(), vec![(9, 2, 1)]);
+        assert!(client.take_voice_frames().is_empty());
+        assert!(client.take_voice_acks().is_empty());
+    }
+
+    #[test]
+    fn voice_and_global_blips_roundtrip_on_the_client() {
         let mut client = with_v3(23, KNOWN_FEATURES, 0);
         client.v3_mut().unwrap().queue_voice_state(5, vec![7, 8]).unwrap();
         let voice = Voice { seq: 9, flags: 1, range: 25.0, channels: vec![5], players: vec![2], data: vec![0xFC; 32] };

@@ -69,6 +69,15 @@ pub struct RuntimeConfig {
     pub pause_world_runs: bool,
     pub pause_block: bool,
     pub list_key_vk: i32,
+    pub voice: bool,
+    pub voice_key_vk: i32,
+    pub voice_mode: crate::voice::Mode,
+    pub voice_volume: f32,
+    pub mic_gain: f32,
+    pub voice_vad: f32,
+    pub voice_input_device: String,
+    pub voice_output_device: String,
+    pub voice_test_tone: bool,
 }
 
 impl RuntimeConfig {
@@ -86,6 +95,15 @@ impl RuntimeConfig {
             pause_world_runs: true,
             pause_block: true,
             list_key_vk: 0x72,
+            voice: true,
+            voice_key_vk: 0x4E,
+            voice_mode: crate::voice::Mode::Ptt,
+            voice_volume: 1.0,
+            mic_gain: 1.0,
+            voice_vad: 0.02,
+            voice_input_device: String::new(),
+            voice_output_device: String::new(),
+            voice_test_tone: false,
         }
     }
 }

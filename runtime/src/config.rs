@@ -235,6 +235,15 @@ pub struct ClientOptions {
     pub pause_world_runs: bool,
     pub pause_block: bool,
     pub players_key: String,
+    pub voice: bool,
+    pub voice_key: String,
+    pub voice_mode: String,
+    pub voice_volume: f32,
+    pub mic_gain: f32,
+    pub voice_vad: f32,
+    pub voice_input_device: String,
+    pub voice_output_device: String,
+    pub voice_test_tone: bool,
 }
 
 impl Default for ClientOptions {
@@ -251,6 +260,15 @@ impl Default for ClientOptions {
             pause_world_runs: true,
             pause_block: true,
             players_key: "F3".to_string(),
+            voice: true,
+            voice_key: "N".to_string(),
+            voice_mode: "ptt".to_string(),
+            voice_volume: 1.0,
+            mic_gain: 1.0,
+            voice_vad: 0.02,
+            voice_input_device: String::new(),
+            voice_output_device: String::new(),
+            voice_test_tone: false,
         }
     }
 }
@@ -283,6 +301,15 @@ impl ClientOptions {
         let pause_world_runs = option_value(ini, "pause_world_runs").map(|raw| raw != "0").unwrap_or(true);
         let pause_block = option_value(ini, "pause_block").map(|raw| raw != "0").unwrap_or(true);
         let players_key = option_value(ini, "players_key").unwrap_or_else(|| "F3".to_string());
+        let voice = option_value(ini, "voice").map(|raw| raw != "0").unwrap_or(true);
+        let voice_key = option_value(ini, "voice_key").unwrap_or_else(|| "N".to_string());
+        let voice_mode = option_value(ini, "voice_mode").unwrap_or_else(|| "ptt".to_string());
+        let voice_volume = atof(&option_value(ini, "voice_volume").unwrap_or_else(|| "1".to_string())) as f32;
+        let mic_gain = atof(&option_value(ini, "mic_gain").unwrap_or_else(|| "1".to_string())) as f32;
+        let voice_vad = atof(&option_value(ini, "voice_vad").unwrap_or_else(|| "0.02".to_string())) as f32;
+        let voice_input_device = option_value(ini, "voice_input_device").unwrap_or_default();
+        let voice_output_device = option_value(ini, "voice_output_device").unwrap_or_default();
+        let voice_test_tone = option_value(ini, "voice_test_tone").is_some_and(|raw| raw == "1");
         ClientOptions {
             server,
             name,
@@ -295,6 +322,15 @@ impl ClientOptions {
             pause_world_runs,
             pause_block,
             players_key,
+            voice,
+            voice_key,
+            voice_mode,
+            voice_volume,
+            mic_gain,
+            voice_vad,
+            voice_input_device,
+            voice_output_device,
+            voice_test_tone,
         }
     }
 
@@ -318,6 +354,16 @@ impl ClientOptions {
         config.pause_world_runs = self.pause_world_runs;
         config.pause_block = self.pause_block;
         config.list_key_vk = self.list_key_vk();
+        config.voice = self.voice;
+        let vk = vimp_ui::key_by_name(&self.voice_key);
+        config.voice_key_vk = if vk != 0 { vk } else { i32::from(b'N') };
+        config.voice_mode = crate::voice::Mode::parse(&self.voice_mode);
+        config.voice_volume = self.voice_volume;
+        config.mic_gain = self.mic_gain;
+        config.voice_vad = self.voice_vad;
+        config.voice_input_device = self.voice_input_device.clone();
+        config.voice_output_device = self.voice_output_device.clone();
+        config.voice_test_tone = self.voice_test_tone;
         config
     }
 }
@@ -464,5 +510,53 @@ mod tests {
         assert!(defaults.pause_keep_running);
         assert!(defaults.pause_world_runs);
         assert!(defaults.pause_block);
+    }
+
+    #[test]
+    fn voice_options_load_from_ini_and_fall_back_on_unknown_values() {
+        let defaults = ClientOptions::from_ini(None);
+        assert!(defaults.voice);
+        assert_eq!(defaults.voice_key, "N");
+        assert_eq!(defaults.voice_mode, "ptt");
+        assert_eq!(defaults.voice_volume, 1.0);
+        assert_eq!(defaults.mic_gain, 1.0);
+        assert_eq!(defaults.voice_vad, 0.02);
+        assert!(defaults.voice_input_device.is_empty());
+        assert!(defaults.voice_output_device.is_empty());
+        assert!(!defaults.voice_test_tone);
+        let config = defaults.runtime_config();
+        assert!(config.voice);
+        assert_eq!(config.voice_key_vk, 0x4E);
+        assert_eq!(config.voice_mode, crate::voice::Mode::Ptt);
+        assert_eq!(config.voice_volume, 1.0);
+        assert_eq!(config.mic_gain, 1.0);
+        assert_eq!(config.voice_vad, 0.02);
+        assert!(config.voice_input_device.is_empty());
+        assert!(config.voice_output_device.is_empty());
+        assert!(!config.voice_test_tone);
+
+        let ini = Ini::parse(
+            "[vimp]\nvoice=0\nvoice_key=F9\nvoice_mode=open\nvoice_volume=0.6\nmic_gain=1.5\nvoice_vad=0.05\nvoice_input_device=in-1\nvoice_output_device=out-2\nvoice_test_tone=1\n",
+        );
+        let config = ClientOptions::from_ini(Some(&ini)).runtime_config();
+        assert!(!config.voice);
+        assert_eq!(config.voice_key_vk, 0x78);
+        assert_eq!(config.voice_mode, crate::voice::Mode::Open);
+        assert!((config.voice_volume - 0.6).abs() < 1e-6);
+        assert!((config.mic_gain - 1.5).abs() < 1e-6);
+        assert!((config.voice_vad - 0.05).abs() < 1e-6);
+        assert_eq!(config.voice_input_device, "in-1");
+        assert_eq!(config.voice_output_device, "out-2");
+        assert!(config.voice_test_tone);
+
+        let numeric = Ini::parse("[vimp]\nvoice_key=20\nvoice_mode=listen\n");
+        let config = ClientOptions::from_ini(Some(&numeric)).runtime_config();
+        assert_eq!(config.voice_key_vk, 20);
+        assert_eq!(config.voice_mode, crate::voice::Mode::Listen);
+
+        let bad = Ini::parse("[vimp]\nvoice_key=bogus\nvoice_mode=nonsense\n");
+        let config = ClientOptions::from_ini(Some(&bad)).runtime_config();
+        assert_eq!(config.voice_key_vk, 0x4E);
+        assert_eq!(config.voice_mode, crate::voice::Mode::Ptt);
     }
 }

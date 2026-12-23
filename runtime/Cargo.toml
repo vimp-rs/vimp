@@ -9,6 +9,7 @@ vimp-net = { path = "../net" }
 vimp-proto = { path = "../proto" }
 vimp-ui = { path = "../ui" }
 vimp-wire = { path = "../wire" }
+rusty-opus = "1.2.1"
 
 [dev-dependencies]
 vimp-server = { path = "../server" }

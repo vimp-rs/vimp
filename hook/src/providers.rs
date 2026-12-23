@@ -1,8 +1,10 @@
 use std::cell::RefCell;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use vimp_client::profiler::profile_dir;
+use vimp_client::voice::Core as VoiceCore;
 use vimp_client::{HostEnv, PlayerState, Profiler};
 use vimp_ui::{Cam, Projection};
 
@@ -124,6 +126,8 @@ pub struct GameEnv<'a> {
     pause: Option<&'a Mutex<Keeper>>,
     profiler: Option<&'a Mutex<Profiler>>,
     running: Vec<String>,
+    voice: Option<(&'a Arc<VoiceCore>, &'a AtomicBool)>,
+    now: u64,
     cache: RefCell<TickCache>,
 }
 
@@ -136,6 +140,8 @@ impl<'a> GameEnv<'a> {
             pause: None,
             profiler: None,
             running: Vec::new(),
+            voice: None,
+            now: 0,
             cache: RefCell::new(TickCache::default()),
         }
     }
@@ -148,6 +154,12 @@ impl<'a> GameEnv<'a> {
     pub fn with_profiler(mut self, profiler: &'a Mutex<Profiler>, running: Vec<String>) -> Self {
         self.profiler = Some(profiler);
         self.running = running;
+        self
+    }
+
+    pub fn with_voice(mut self, core: &'a Arc<VoiceCore>, on: &'a AtomicBool, now: u64) -> Self {
+        self.voice = Some((core, on));
+        self.now = now;
         self
     }
 
@@ -370,6 +382,32 @@ impl HostEnv for GameEnv<'_> {
             open_page(&path);
         }
         lines
+    }
+
+    fn voice_on(&self) -> bool {
+        self.voice.is_some_and(|(_, on)| on.load(Ordering::Relaxed))
+    }
+
+    fn voice_talking(&self, id: u16) -> bool {
+        self.voice
+            .is_some_and(|(core, on)| on.load(Ordering::Relaxed) && core.talking(id, self.now))
+    }
+
+    fn voice_self_talking(&self) -> bool {
+        self.voice
+            .is_some_and(|(core, on)| on.load(Ordering::Relaxed) && core.self_talking(self.now))
+    }
+
+    fn voice_mute(&mut self, id: u16, name: &str) {
+        if let Some((core, _)) = self.voice {
+            core.mute_speaker(id, name);
+        }
+    }
+
+    fn voice_unmute(&mut self, id: u16) {
+        if let Some((core, _)) = self.voice {
+            core.unmute_speaker(id);
+        }
     }
 }
 
@@ -793,5 +831,33 @@ mod tests {
             env.profiler(&args("profiler record stop")),
             ["Stopped the recording: profiler view, or profiler save <name>"]
         );
+    }
+
+    #[test]
+    fn voice_provider_reads_shared_voice_state_and_mutes_speakers() {
+        let invoker = Mutex::new(Invoker::new(None));
+        let core = Arc::new(VoiceCore::new());
+        let on = AtomicBool::new(false);
+        core.on_from(7, 1, 10.0, &[0x78, 0x01, 0x02], 1_000);
+        assert!(core.talking(7, 1_000));
+        let mut env = GameEnv::new("Vice".to_string(), 60, &invoker).with_voice(&core, &on, 1_000);
+        assert!(!env.voice_on());
+        assert!(!env.voice_self_talking());
+        assert!(!env.voice_talking(7));
+        on.store(true, Ordering::Relaxed);
+        assert!(env.voice_on());
+        assert!(env.voice_talking(7));
+        assert!(!env.voice_self_talking());
+        let tone = [0i16; vimp_client::voice::FRAME];
+        core.transmit_for(1_000, 40);
+        core.capture(&tone, 1_000);
+        assert!(env.voice_self_talking());
+        env.voice_mute(7, "Bob");
+        assert!(!env.voice_talking(7));
+        assert!(core.speakers().is_empty());
+        env.voice_unmute(7);
+        core.on_from(7, 2, 10.0, &[0x78, 0x01, 0x02], 1_000);
+        assert!(env.voice_talking(7));
+        let _ = core.take_outgoing();
     }
 }

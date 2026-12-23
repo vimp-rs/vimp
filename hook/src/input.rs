@@ -356,6 +356,10 @@ mod windows {
         }
     }
 
+    pub fn game_focused() -> bool {
+        game_has_focus()
+    }
+
     fn key_down_raw(vk: i32) -> bool {
         raw_key_state(vk) < 0
     }
@@ -488,8 +492,8 @@ mod windows {
 
 #[cfg(windows)]
 pub use windows::{
-    ctrl_down, end_frame, key_text, poll_edges, poll_pads, raw_key_state, shift_down, start,
-    KeyEdge,
+    ctrl_down, end_frame, game_focused, key_text, poll_edges, poll_pads, raw_key_state, shift_down,
+    start, KeyEdge,
 };
 
 #[cfg(test)]
