@@ -350,6 +350,14 @@ impl Invoker {
         }
         &self.ret
     }
+
+    pub fn invoke(&mut self, id: u64, args: &[u64]) -> [u64; NATIVE_RET_CELLS] {
+        self.pending_id = id;
+        let count = args.len().min(MAX_NATIVE_ARGS);
+        self.args[..count].copy_from_slice(&args[..count]);
+        self.argc = count;
+        *self.call()
+    }
 }
 
 #[cfg(windows)]
@@ -531,6 +539,54 @@ mod tests {
         allowed.init(10);
         allowed.push64(3);
         assert_eq!(allowed.call()[0], 3);
+    }
+
+    #[test]
+    fn invoker_invoke_returns_cells_for_known_and_zero_for_missing() {
+        let mut invoker = Invoker::new(None);
+        invoker.register(10, sum_handler);
+        let result = invoker.invoke(10, &[5, 7, 9]);
+        assert_eq!(result[0], 21);
+        assert_eq!(result[1], 3);
+        assert_eq!(result[2], 4);
+        assert_eq!(invoker.last_fault(), 0);
+        assert_eq!(invoker.invoke(11, &[1, 2]), [0u64; NATIVE_RET_CELLS]);
+        assert_eq!(invoker.last_fault(), 0);
+    }
+
+    #[test]
+    fn invoker_invoke_caps_arguments_and_keeps_pending_state_consistent() {
+        let mut invoker = Invoker::new(None);
+        invoker.register(10, sum_handler);
+        let args: Vec<u64> = (0..(MAX_NATIVE_ARGS as u64 + 8)).collect();
+        let result = invoker.invoke(10, &args);
+        assert_eq!(result[1], MAX_NATIVE_ARGS as u64);
+        assert_eq!(result[0], (0..MAX_NATIVE_ARGS as u64).sum::<u64>());
+        invoker.init(10);
+        invoker.push64(2);
+        assert_eq!(invoker.call()[0], 2);
+    }
+
+    #[test]
+    fn invoker_invoke_refuses_when_called_from_another_thread() {
+        let mut invoker = Invoker::new(Some(current_thread_id().wrapping_add(1)));
+        invoker.register(10, sum_handler);
+        assert_eq!(invoker.invoke(10, &[3]), [0u64; NATIVE_RET_CELLS]);
+        let mut allowed = Invoker::new(Some(current_thread_id()));
+        allowed.register(10, sum_handler);
+        assert_eq!(allowed.invoke(10, &[3])[0], 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invoker_invoke_recovers_from_faults() {
+        let mut invoker = Invoker::new(None);
+        invoker.register(1, sum_handler);
+        invoker.register(2, fault_handler);
+        assert_eq!(invoker.invoke(2, &[1]), [0u64; NATIVE_RET_CELLS]);
+        assert_eq!(invoker.last_fault(), 0xC000_0005);
+        assert_eq!(invoker.invoke(1, &[41])[0], 41);
+        assert_eq!(invoker.last_fault(), 0);
     }
 
     #[test]

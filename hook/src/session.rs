@@ -11,6 +11,7 @@ use crate::overlay::{OverlayItem, OverlayState};
 use crate::pe::PeImage;
 use crate::plugin::{self, Plugin};
 use crate::present::{self, PresentHost};
+use crate::providers::GameEnv;
 use crate::schedule::ThreadElection;
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
@@ -19,9 +20,9 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
-use vimp_client::{ChatKey, ChatMods, ClientOptions, HostEnv, PlayerState, RuntimeConfig};
+use vimp_client::{ChatKey, ChatMods, ClientOptions, RuntimeConfig};
 use vimp_present::{Mods, TextMetrics};
-use windows_sys::Win32::Foundation::{CloseHandle, HMODULE, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
     TH32CS_SNAPMODULE32,
@@ -30,7 +31,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     CreateThread, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, Sleep,
     TerminateProcess,
@@ -417,7 +418,11 @@ fn tick_guarded(info: TickInfo) {
     let pass_edges;
     {
         let mut client = app.client.lock().unwrap();
-        let mut env = GameEnv::new(client.server.clone(), app.fps.load(Ordering::Relaxed) as i32);
+        let mut env = GameEnv::new(
+            client.server.clone(),
+            app.fps.load(Ordering::Relaxed) as i32,
+            &app.invoker,
+        );
         let outcome = client.step(now, &mut env);
         quit |= outcome.quit;
         for edge in &edges {
@@ -528,45 +533,6 @@ fn tick_guarded(info: TickInfo) {
     render_frame(app, end_now);
     input::end_frame(&app.block);
     app.tick_thread.store(0, Ordering::Release);
-}
-
-struct GameEnv {
-    server: String,
-    fps: i32,
-}
-
-impl GameEnv {
-    fn new(server: String, fps: i32) -> Self {
-        GameEnv { server, fps }
-    }
-}
-
-impl HostEnv for GameEnv {
-    fn player(&self) -> Option<PlayerState> {
-        None
-    }
-
-    fn clock(&self) -> Option<(i32, i32)> {
-        let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
-        unsafe { GetLocalTime(&mut st) };
-        Some((i32::from(st.wHour), i32::from(st.wMinute)))
-    }
-
-    fn set_clock(&mut self, _hours: i32, _minutes: i32) {}
-
-    fn kill(&mut self) {}
-
-    fn fps(&self) -> i32 {
-        self.fps
-    }
-
-    fn server_name(&self) -> &str {
-        &self.server
-    }
-
-    fn set_clipboard(&mut self, text: &str) -> bool {
-        vimp_present::set_clipboard_text(text)
-    }
 }
 
 fn load_plugins() -> usize {
