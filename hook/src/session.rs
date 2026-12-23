@@ -20,6 +20,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use vimp_client::menu::Menu;
 use vimp_client::voice::{self, FrameContext, Mode, Scripted};
 use vimp_client::{ChatKey, ChatMods, ClientOptions, HostEnv, Profiler, RuntimeConfig};
 use vimp_present::{Mods, TextMetrics};
@@ -39,8 +40,6 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const IMAGE_PREFIXES: [&str; 3] = ["victory-image-", "darner-image-", "larp-image-"];
-const VK_F8: u32 = 0x77;
-const VK_RETURN: u32 = 0x0D;
 const GAME_PDB: &[u8] = b"game_scarlett_master.pdb";
 const MIN_GAME_IMAGE: usize = 64 << 20;
 const DEBUG_DIRECTORY_INDEX: usize = 6;
@@ -656,6 +655,7 @@ fn tick_guarded(info: TickInfo) {
     let mut quit = false;
     let mut blocked = false;
     let pass_edges;
+    let offline;
     {
         let mut client = app.client.lock().unwrap();
         let running: Vec<String> = client
@@ -674,139 +674,224 @@ fn tick_guarded(info: TickInfo) {
         .with_pause(&app.pause)
         .with_profiler(&app.profiler, running)
         .with_voice(&app.voice.core, &app.voice.on, now);
-        {
-            let my_id = client
-                .link
-                .runtime()
-                .player_id()
-                .map(i32::from)
-                .unwrap_or(-1);
-            let pause_cfg = &client.link.runtime().config;
-            let ped_valid = env.ped_valid();
-            let loadscreen = env.loadscreen();
-            let game_base = app.game_base.load(Ordering::Acquire);
-            let game_build = app.game_build.load(Ordering::Acquire);
-            let mut keeper = app.pause.lock().unwrap();
-            let mut log = |line: &str| crate::logf!("{line}");
-            keeper.step(
-                &app.invoker,
-                pause_cfg,
-                my_id,
-                ped_valid,
-                loadscreen,
-                game_base,
-                game_build,
-                now,
-                &mut log,
-            );
-        }
-        {
-            let focused = crate::input::game_focused();
-            let key_vk = client.link.runtime().config.voice_key_vk;
-            let key_down = crate::input::raw_key_state(key_vk) < 0;
-            let me_pos = env.player().map(|p| p.pos);
-            let yaw = env.camera().map(|cam| cam.rot[2]).unwrap_or(0.0);
-            let remotes: BTreeMap<u16, [f32; 3]> = client
-                .link
-                .runtime()
-                .world()
-                .players()
-                .filter(|player| player.spawned())
-                .filter_map(|player| player.last_pose().map(|pose| (player.net, pose.pos)))
-                .collect();
-            voice_pump(
-                app,
-                &mut client,
-                now,
-                focused,
-                key_down,
-                me_pos,
-                yaw,
-                &remotes,
-            );
-        }
-        let outcome = client.step(now, &mut env);
-        quit |= outcome.quit;
-        if let Ok(mut profiler) = app.profiler.lock() {
-            for line in profiler.tick() {
-                client.console.output(&line);
+        offline = client.lobby.on;
+        let world_up = env.world_ready();
+        client.lobby_frame(now, world_up);
+        client.menu.voice_usable = client.link.runtime().player_id().is_none()
+            || app
+                .voice
+                .scripted
+                .lock()
+                .map(|s| s.active)
+                .unwrap_or(false);
+        let mic_meter = |rms: f32| {
+            if rms <= 0.0 {
+                0.0
+            } else {
+                ((20.0 * rms.log10() + 54.0) / 48.0).clamp(0.0, 1.0)
             }
+        };
+        let meter = if app.voice.on.load(Ordering::Relaxed) {
+            mic_meter(app.voice.core.mic_level())
+        } else {
+            0.0
+        };
+        let voice_mode = client.link.runtime().config.voice_mode;
+        let vad = client.link.runtime().config.voice_vad;
+        let mark = if voice_mode == Mode::Open {
+            mic_meter(vad)
+        } else {
+            -1.0
+        };
+        client.menu.set_mic_level(meter, mark);
+        let (menu_block, effects) = client.menu_tick(&edges, now);
+        if effects.test_sound {
+            app.voice.core.test_sound();
         }
-        if let Some(line) = crate::pads::minute_report(now) {
-            crate::logf!("{line}");
+        if let Some(value) = effects.hear_self {
+            let allowed = client.link.runtime().config.voice_mode != Mode::Listen;
+            app.voice.core.set_monitor(value && allowed);
         }
-        for edge in &edges {
-            if edge.down {
-                client.handle_list_key(edge.vk, &env);
-            }
-        }
-        present::feed_logs(&mut client.console, &app.log_cursor);
-        let (console_tick, submits) = present::process_console_keys_host(
-            &mut client.console,
-            &edges,
-            &texts,
-            Mods {
-                ctrl,
-                shift,
-                alt: false,
-            },
-        );
-        blocked |= console_tick.block;
-        pass_edges = console_tick.pass;
-        for line in submits {
-            let outcome = client.submit_console(&line, now, &mut env);
-            quit |= outcome.quit;
-        }
-        if client.console.is_open() && client.chat.typing {
-            client.chat.cancel();
-        }
-        if !client.console.is_open() {
-            let mut chat_block = client.chat.typing;
-            for (index, edge) in edges.iter().enumerate() {
-                if edge.vk == VK_F8 {
-                    continue;
-                }
-                if !client.chat.typing {
-                    if edge.down
-                        && edge.vk == VK_RETURN
-                        && !ctrl
-                        && !edge.alt
-                        && client.open_chat(now)
-                    {
-                        chat_block = true;
-                    }
-                    continue;
-                }
-                chat_block = true;
-                if !edge.down {
-                    continue;
-                }
-                let cmods = ChatMods {
-                    ctrl,
-                    shift,
-                    alt: edge.alt,
-                };
-                let key = chat_vk(edge.vk).or_else(|| {
-                    (ctrl && !edge.alt && (edge.vk as u8).is_ascii_uppercase())
-                        .then_some(ChatKey::Char((edge.vk as u8 as char).to_ascii_uppercase()))
-                });
-                if let Some(key) = key {
-                    let outcome = client.chat_key(key, cmods, now, &mut env);
+        let console_key = client.console_key_vk;
+        let console_enabled = client.console_enabled;
+        if offline {
+            let mut pass = Vec::new();
+            if menu_block {
+                blocked = true;
+            } else if console_enabled {
+                present::feed_logs(&mut client.console, &app.log_cursor);
+                let (console_tick, submits) = present::process_console_keys_host_key(
+                    &mut client.console,
+                    &edges,
+                    &texts,
+                    Mods {
+                        ctrl,
+                        shift,
+                        alt: false,
+                    },
+                    console_key,
+                );
+                blocked |= console_tick.block;
+                pass = console_tick.pass;
+                for line in submits {
+                    let outcome = client.submit_console(&line, now, &mut env);
                     quit |= outcome.quit;
-                } else if !ctrl && !edge.alt {
-                    if let Some(text) = texts.get(index) {
-                        for ch in text.chars() {
-                            if ch >= '\u{20}' && ch != '\u{7f}' {
-                                let outcome = client.chat_key(ChatKey::Char(ch), cmods, now, &mut env);
-                                quit |= outcome.quit;
+                }
+            } else {
+                pass = edges.clone();
+            }
+            pass_edges = pass;
+            let outcome = client.step_offline(now, &mut env);
+            quit |= outcome.quit;
+        } else {
+            {
+                let my_id = client
+                    .link
+                    .runtime()
+                    .player_id()
+                    .map(i32::from)
+                    .unwrap_or(-1);
+                let pause_cfg = &client.link.runtime().config;
+                let ped_valid = env.ped_valid();
+                let loadscreen = env.loadscreen();
+                let game_base = app.game_base.load(Ordering::Acquire);
+                let game_build = app.game_build.load(Ordering::Acquire);
+                let mut keeper = app.pause.lock().unwrap();
+                let mut log = |line: &str| crate::logf!("{line}");
+                keeper.step(
+                    &app.invoker,
+                    pause_cfg,
+                    my_id,
+                    ped_valid,
+                    loadscreen,
+                    game_base,
+                    game_build,
+                    now,
+                    &mut log,
+                );
+            }
+            {
+                let focused = crate::input::game_focused();
+                let key_vk = client.link.runtime().config.voice_key_vk;
+                let key_down = crate::input::raw_key_state(key_vk) < 0;
+                let me_pos = env.player().map(|p| p.pos);
+                let yaw = env.camera().map(|cam| cam.rot[2]).unwrap_or(0.0);
+                let remotes: BTreeMap<u16, [f32; 3]> = client
+                    .link
+                    .runtime()
+                    .world()
+                    .players()
+                    .filter(|player| player.spawned())
+                    .filter_map(|player| player.last_pose().map(|pose| (player.net, pose.pos)))
+                    .collect();
+                voice_pump(
+                    app,
+                    &mut client,
+                    now,
+                    focused,
+                    key_down,
+                    me_pos,
+                    yaw,
+                    &remotes,
+                );
+            }
+            let outcome = client.step(now, &mut env);
+            quit |= outcome.quit;
+            if let Ok(mut profiler) = app.profiler.lock() {
+                for line in profiler.tick() {
+                    client.console.output(&line);
+                }
+            }
+            if let Some(line) = crate::pads::minute_report(now) {
+                crate::logf!("{line}");
+            }
+            let mut pass = Vec::new();
+            if menu_block {
+                blocked = true;
+            } else {
+                for edge in &edges {
+                    if edge.down {
+                        client.handle_list_key(edge.vk, &env);
+                    }
+                }
+                present::feed_logs(&mut client.console, &app.log_cursor);
+                if console_enabled {
+                    let (console_tick, submits) = present::process_console_keys_host_key(
+                        &mut client.console,
+                        &edges,
+                        &texts,
+                        Mods {
+                            ctrl,
+                            shift,
+                            alt: false,
+                        },
+                        console_key,
+                    );
+                    blocked |= console_tick.block;
+                    pass = console_tick.pass;
+                    for line in submits {
+                        let outcome = client.submit_console(&line, now, &mut env);
+                        quit |= outcome.quit;
+                    }
+                } else {
+                    pass = edges.clone();
+                }
+                if client.console.is_open() && client.chat.typing {
+                    client.chat.cancel();
+                }
+                if !client.console.is_open() {
+                    let chat_open_vk = client.menu.vk("chat_key", "Enter");
+                    let mut chat_block = client.chat.typing;
+                    for (index, edge) in edges.iter().enumerate() {
+                        if console_enabled && edge.vk == console_key {
+                            continue;
+                        }
+                        if !client.chat.typing {
+                            if edge.down
+                                && edge.vk == chat_open_vk
+                                && !ctrl
+                                && !edge.alt
+                                && client.open_chat(now)
+                            {
+                                chat_block = true;
+                            }
+                            continue;
+                        }
+                        chat_block = true;
+                        if !edge.down {
+                            continue;
+                        }
+                        let cmods = ChatMods {
+                            ctrl,
+                            shift,
+                            alt: edge.alt,
+                        };
+                        let key = chat_vk(edge.vk).or_else(|| {
+                            (ctrl && !edge.alt && (edge.vk as u8).is_ascii_uppercase()).then_some(
+                                ChatKey::Char((edge.vk as u8 as char).to_ascii_uppercase()),
+                            )
+                        });
+                        if let Some(key) = key {
+                            let outcome = client.chat_key(key, cmods, now, &mut env);
+                            quit |= outcome.quit;
+                        } else if !ctrl && !edge.alt {
+                            if let Some(text) = texts.get(index) {
+                                for ch in text.chars() {
+                                    if ch >= '\u{20}' && ch != '\u{7f}' {
+                                        let outcome =
+                                            client.chat_key(ChatKey::Char(ch), cmods, now, &mut env);
+                                        quit |= outcome.quit;
+                                    }
+                                }
                             }
                         }
                     }
+                    if chat_block {
+                        blocked = true;
+                    }
                 }
             }
-            if chat_block {
-                blocked = true;
-            }
+            pass_edges = pass;
         }
         let logs = client.take_logs();
         for line in logs {
@@ -832,12 +917,14 @@ fn tick_guarded(info: TickInfo) {
             }
         }
     }
-    if reload_key {
-        request_reload();
-    }
-    app.scripts.run_due(now);
-    if app.reload.swap(false, Ordering::AcqRel) {
-        reload_plugins();
+    if !offline {
+        if reload_key {
+            request_reload();
+        }
+        app.scripts.run_due(now);
+        if app.reload.swap(false, Ordering::AcqRel) {
+            reload_plugins();
+        }
     }
     let end_now = unsafe { GetTickCount64() };
     render_frame(app, end_now);
@@ -1049,7 +1136,9 @@ fn start_inner() {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    crate::log::open(&hook_dir.join("ViceHook.log"));
+    if crate::log::open(&hook_dir.join("ViceHook.log")) {
+        crate::lobby_os::write_session_marker(&hook_dir.join("ViceHook.log"));
+    }
     crate::logf!(
         "vimp-hook {}.{}.{} (ViceHook SDK 0x{:06X})",
         HOOK_VERSION >> 16,
@@ -1058,7 +1147,8 @@ fn start_inner() {
         HOOK_VERSION
     );
     *app().hook_dir.write().unwrap() = hook_dir.clone();
-    let options = ClientOptions::load(Some(&hook_dir.join("vimp.ini")));
+    let ini_path = hook_dir.join("vimp.ini");
+    let options = ClientOptions::load(Some(&ini_path));
     {
         let mut choice = crate::pads::ALL;
         if crate::pads::parse(&options.pad, &mut choice) {
@@ -1071,34 +1161,63 @@ fn start_inner() {
         }
     }
     let runtime_config = options.runtime_config();
-    let shell = match ClientShell::open(
-        &options.server,
-        runtime_config.clone(),
-        Box::new(app().metrics.clone()),
-        Box::new(SystemClipboard),
-    ) {
-        Ok(shell) => {
-            crate::logf!(
-                "client: {} as {} at {}",
-                options.server,
-                options.name,
-                shell.server
-            );
-            shell
-        }
-        Err(err) => {
-            crate::logf!(
-                "client: cannot open {}: {err}; staying offline as {}",
-                options.server,
-                options.name
-            );
-            ClientShell::offline(
-                runtime_config,
-                Box::new(app().metrics.clone()),
-                Box::new(SystemClipboard),
-            )
+    let offline = match std::env::var_os("VIMP_SERVER") {
+        None => true,
+        Some(value) => value.is_empty(),
+    };
+    let mut shell = if offline {
+        ClientShell::offline(
+            runtime_config,
+            Box::new(app().metrics.clone()),
+            Box::new(SystemClipboard),
+        )
+    } else {
+        match ClientShell::open(
+            &options.server,
+            runtime_config.clone(),
+            Box::new(app().metrics.clone()),
+            Box::new(SystemClipboard),
+        ) {
+            Ok(shell) => {
+                crate::logf!(
+                    "client: {} as {} at {}",
+                    options.server,
+                    options.name,
+                    shell.server
+                );
+                shell
+            }
+            Err(err) => {
+                crate::logf!(
+                    "client: cannot open {}: {err}; staying offline as {}",
+                    options.server,
+                    options.name
+                );
+                ClientShell::offline(
+                    runtime_config,
+                    Box::new(app().metrics.clone()),
+                    Box::new(SystemClipboard),
+                )
+            }
         }
     };
+    shell.hook_dir = hook_dir.clone();
+    shell.ini_path = Some(ini_path.clone());
+    shell.menu = Menu::new(Some(ini_path.clone()));
+    shell.console_key_vk = shell.menu.vk("console_key", "F8");
+    let ini = vimp_client::config::Ini::read(&ini_path);
+    shell.console_enabled = vimp_client::config::option_value(ini.as_ref(), "console")
+        .map(|value| value != "0")
+        .unwrap_or(true);
+    shell.lobby.on = offline;
+    if offline {
+        let key = shell.menu.value("menu_key");
+        let key = if key.is_empty() { "F2" } else { key };
+        crate::logf!(
+            "lobby: no server given (the game was not started by vimp play): offline, {key} lists the servers"
+        );
+    }
+    crate::logf!("{}", shell.menu.load_line());
     *app().client.lock().unwrap() = shell;
     let game = {
         let mut attempts = 0;

@@ -1,12 +1,21 @@
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use vimp_client::lobby::{PressOutcome, REFRESH_ERROR_NO_START};
+use vimp_client::menu::{Menu, MenuDevice, MenuEvent};
+use vimp_client::settings::SERVERS_PAGE;
+use vimp_client::voice::Mode;
 use vimp_client::{
     ChatContext, ChatController, ChatEvent, ChatKey, ChatMods, ClientLink, Clipboard, ConnectionState, Host,
-    HostAction, HostEnv, JoinProgress, Part, Protocol, RuntimeConfig, RuntimeEvent, Tone,
+    HostAction, HostEnv, JoinProgress, Lobby, Part, Protocol, ResourceSettings, RuntimeConfig, RuntimeEvent, Tone,
 };
 use vimp_present::Console;
 use vimp_ui::{
-    key_ini_name, merge_rows, row_distance, Cam, HudRemote, JoinScreenView, ListRow, Metrics, Projection, TagView,
-    Theme, UiState,
+    key_by_name, key_ini_name, merge_rows, row_distance, Cam, HudRemote, JoinScreenView, ListRow, Metrics,
+    Projection, TagView, Theme, UiState,
 };
+
+pub const VERSION: &str = "0.3.8-beta.2";
 
 #[derive(Clone, Debug)]
 pub struct HudFrame {
@@ -109,6 +118,12 @@ impl Clipboard for SystemClipboard {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MenuEffects {
+    pub test_sound: bool,
+    pub hear_self: Option<bool>,
+}
+
 pub struct ClientShell {
     pub link: ClientLink,
     pub host: Host,
@@ -120,6 +135,18 @@ pub struct ClientShell {
     pub link_reason: String,
     pub join_progress: JoinProgress,
     pub world_ready: bool,
+    pub pause_menu: bool,
+    pub lobby: Lobby,
+    pub menu: Menu,
+    pub resources: ResourceSettings,
+    pub ini_path: Option<PathBuf>,
+    pub hook_dir: PathBuf,
+    pub console_key_vk: u32,
+    pub console_enabled: bool,
+    pub refresh_rx: Option<Receiver<crate::lobby_os::RefreshDone>>,
+    pub start_rx: Option<Receiver<crate::lobby_os::StartDone>>,
+    pub start_addr: Option<String>,
+    pub switch_process: Option<usize>,
     join_done: bool,
     join_hide_after: u64,
     join_open: bool,
@@ -165,6 +192,7 @@ impl ClientShell {
             server
         };
         let link = link;
+        let lobby = Lobby::new(&label);
         ClientShell {
             link,
             host: Host::new(),
@@ -176,6 +204,18 @@ impl ClientShell {
             link_reason: String::new(),
             join_progress: JoinProgress::default(),
             world_ready: true,
+            pause_menu: false,
+            lobby,
+            menu: Menu::new(None),
+            resources: ResourceSettings::new(),
+            ini_path: None,
+            hook_dir: PathBuf::new(),
+            console_key_vk: 0x77,
+            console_enabled: true,
+            refresh_rx: None,
+            start_rx: None,
+            start_addr: None,
+            switch_process: None,
             join_done: false,
             join_hide_after: 0,
             join_open: false,
@@ -229,7 +269,7 @@ impl ClientShell {
     }
 
     pub fn handle_list_key(&mut self, vk: u32, env: &dyn HostEnv) -> bool {
-        if vk == self.ui.settings.list_key_vk as u32 && !env.menu_open() {
+        if vk == self.ui.settings.list_key_vk as u32 && !env.menu_open() && !self.menu.active() {
             self.ui.toggle_player_list();
             true
         } else {
@@ -239,9 +279,313 @@ impl ClientShell {
 
     fn update_hud_state(&mut self, env: &dyn HostEnv) {
         let loadscreen = env.loadscreen();
+        let menu_open = env.menu_open();
+        self.pause_menu = menu_open;
         self.ui.loadscreen = loadscreen;
-        self.ui.pause_hud =
-            loadscreen || (self.link.runtime().config.pause_hide_hud && env.menu_open());
+        self.ui.pause_hud = loadscreen || (self.link.runtime().config.pause_hide_hud && menu_open);
+    }
+
+    pub fn sync_menu_settings(&mut self) {
+        let previous_debug = self.host.settings.debug;
+        let debug = self.menu.bool_value("debug");
+        self.host.settings.debug = debug;
+        if debug && !previous_debug {
+            self.host.debug_panel = true;
+        }
+        if let Some(value) = self.menu.f32_value("tag_range") {
+            self.host.settings.tag_range = value;
+        }
+        if let Some(value) = self.menu.f32_value("ui_scale") {
+            self.host.settings.ui_scale = value;
+        }
+        if let Ok(value) = self.menu.value("chat_lines").parse::<i32>() {
+            self.ui.settings.chat_lines = value.clamp(1, 30);
+        }
+        if let Ok(value) = self.menu.value("chat_lines_typing").parse::<i32>() {
+            self.ui.settings.chat_lines_typing = value.clamp(1, 40);
+        }
+        let config = &mut self.link.runtime_mut().config;
+        let players_key = key_by_name(self.menu.value("players_key"));
+        if players_key != 0 {
+            config.list_key_vk = players_key;
+        }
+        let voice_key = key_by_name(self.menu.value("voice_key"));
+        if voice_key != 0 {
+            config.voice_key_vk = voice_key;
+        }
+        config.voice = self.menu.bool_value("voice");
+        config.voice_mode = Mode::parse(self.menu.value("voice_mode"));
+        if let Some(value) = self.menu.f32_value("voice_volume") {
+            config.voice_volume = value;
+        }
+        if let Some(value) = self.menu.f32_value("mic_gain") {
+            config.mic_gain = value;
+        }
+        config.voice_input_device = self.menu.value("voice_input_device").to_string();
+        config.voice_output_device = self.menu.value("voice_output_device").to_string();
+        if let Ok(value) = self.menu.value("conn_lost_after").trim().parse::<i64>() {
+            config.conn_lost_after_ms = value.clamp(0, 60) as u64 * 1000;
+        }
+        if let Ok(value) = self.menu.value("conn_lost_countdown").trim().parse::<i64>() {
+            config.conn_lost_countdown_ms = value.clamp(1, 300) as u64 * 1000;
+        }
+    }
+
+    pub fn refresh_menu_devices(&mut self) {
+        let input: Vec<MenuDevice> = vimp_client::voice::devices(true)
+            .into_iter()
+            .map(|d| MenuDevice {
+                id: d.id,
+                name: d.name,
+                is_default: d.is_default,
+            })
+            .collect();
+        let output: Vec<MenuDevice> = vimp_client::voice::devices(false)
+            .into_iter()
+            .map(|d| MenuDevice {
+                id: d.id,
+                name: d.name,
+                is_default: d.is_default,
+            })
+            .collect();
+        self.menu.refresh_devices(&input, &output);
+    }
+
+    pub fn open_menu(&mut self, page: u8, now: u64) {
+        self.menu.open(page, now, &mut self.lobby);
+        self.refresh_menu_devices();
+    }
+
+    pub fn spawn_refresh(&mut self) {
+        if self.refresh_rx.is_some() {
+            return;
+        }
+        let ini = self.ini_path.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let done = crate::lobby_os::refresh_worker(ini);
+            let _ = tx.send(done);
+        });
+        self.refresh_rx = Some(rx);
+    }
+
+    pub fn begin_start(&mut self, addr: &str) -> bool {
+        let Some(host) = crate::lobby_os::host_exe(self.ini_path.as_deref()) else {
+            let colour = self.ui.theme.danger;
+            self.ui.notice("Servers", "vimp.exe was not found", colour);
+            return false;
+        };
+        let host = host.to_string_lossy().into_owned();
+        self.lobby.starting = true;
+        self.start_addr = Some(addr.to_string());
+        let layer = crate::lobby_os::layer_exe();
+        let log_path = self.hook_dir.join("vimp-switch.log").to_string_lossy().into_owned();
+        let addr_owned = addr.to_string();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let done = crate::lobby_os::start_worker(host, addr_owned, layer, log_path);
+            let _ = tx.send(done);
+        });
+        self.start_rx = Some(rx);
+        true
+    }
+
+    pub fn poll_workers(&mut self, now: u64) {
+        let refresh = match &self.refresh_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(done) => Some(Ok(done)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+        if let Some(result) = refresh {
+            self.refresh_rx = None;
+            let (list, error) = match result {
+                Ok(done) => (done.list, done.error),
+                Err(()) => (Vec::new(), REFRESH_ERROR_NO_START.to_string()),
+            };
+            let line = self.lobby.finish_refresh(list, error, now);
+            self.pending_logs.push(line);
+        }
+        let start = match &self.start_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(done) => Some(Ok(done)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+        if let Some(result) = start {
+            self.start_rx = None;
+            let addr = self.start_addr.take().unwrap_or_default();
+            match result {
+                Ok(done) => {
+                    if let Some(handle) = done.process {
+                        let line = self.lobby.start_detached_result(&done.addr, true);
+                        self.pending_logs.push(line);
+                        self.lobby.starting = false;
+                        self.switch_process = Some(handle);
+                        self.lobby.quit_at = now.saturating_add(1500);
+                    } else {
+                        self.lobby.starting = false;
+                        self.pending_logs.push(format!(
+                            "lobby: cannot start the game on {}: {}",
+                            done.addr, done.why
+                        ));
+                        self.lobby.fail = done.why;
+                    }
+                }
+                Err(()) => {
+                    self.lobby.starting = false;
+                    let why = REFRESH_ERROR_NO_START.to_string();
+                    self.pending_logs.push(format!("lobby: cannot start the game on {addr}: {why}"));
+                    self.lobby.fail = why;
+                }
+            }
+        }
+    }
+
+    pub fn handle_menu_events(&mut self) -> MenuEffects {
+        let mut effects = MenuEffects::default();
+        for event in self.menu.take_events() {
+            match event {
+                MenuEvent::Log(line) => self.pending_logs.push(line),
+                MenuEvent::Notice { tag, text } => {
+                    let colour = self.ui.theme.aqua;
+                    self.ui.notice(tag, text, colour);
+                }
+                MenuEvent::RefreshLobby => self.spawn_refresh(),
+                MenuEvent::PressServer { outcome, .. } => match outcome {
+                    PressOutcome::AlreadyHere => {
+                        let colour = self.ui.theme.aqua;
+                        self.ui.notice("Servers", "You are on this server", colour);
+                    }
+                    PressOutcome::Password(text) => {
+                        let colour = self.ui.theme.warn;
+                        self.ui.notice("Servers", text, colour);
+                    }
+                    PressOutcome::Armed | PressOutcome::Busy => {}
+                    PressOutcome::Start { addr, .. } => {
+                        self.begin_start(&addr);
+                    }
+                },
+                MenuEvent::TestSound => effects.test_sound = true,
+                MenuEvent::HearSelf(value) => effects.hear_self = Some(value),
+            }
+        }
+        effects
+    }
+
+    pub fn handle_quit_due(&mut self) {
+        let handle = self.switch_process.take().unwrap_or(0);
+        let state = if handle != 0 {
+            crate::lobby_os::wait_process(handle, 0)
+        } else {
+            u32::MAX
+        };
+        if state == crate::lobby_os::WAIT_TIMEOUT_VALUE {
+            crate::lobby_os::close_process(handle);
+            crate::logf!("lobby: the game closes for the server picked");
+            crate::lobby_os::mark_switch_intent(&self.hook_dir.join("ViceHook.log"));
+            if let Err(error) = crate::lobby_os::terminate_self() {
+                crate::logf!(
+                    "lobby: server-switch close failed (Windows error {error}); see vimp-switch.log"
+                );
+                let colour = self.ui.theme.danger;
+                self.ui
+                    .notice("Servers", "Could not close this game. See vimp-switch.log.", colour);
+            }
+        } else {
+            let mut logged = false;
+            if state == crate::lobby_os::WAIT_EXITED_VALUE {
+                if let Some(code) = crate::lobby_os::exit_code(handle) {
+                    crate::logf!("lobby: launcher exited before the switch (code {code}); see vimp-switch.log");
+                    logged = true;
+                }
+            }
+            if !logged {
+                crate::logf!("lobby: could not confirm the launcher was still running; see vimp-switch.log");
+            }
+            crate::lobby_os::close_process(handle);
+            let colour = self.ui.theme.danger;
+            self.ui.notice(
+                "Servers",
+                "The restart did not start. See vimp-switch.log beside vimp.asi.",
+                colour,
+            );
+        }
+    }
+
+    pub fn lobby_frame(&mut self, now: u64, world_up: bool) {
+        self.ui.now = now;
+        let out = self.lobby.step(world_up, now);
+        if let Some(text) = out.fail_notice {
+            let colour = self.ui.theme.danger;
+            self.ui.notice("Servers", text, colour);
+        }
+        if out.opened_menu {
+            crate::logf!("lobby: the world is up, offline: the server list opens (F2)");
+        }
+        if out.fetch_list && self.lobby.begin_refresh() {
+            self.spawn_refresh();
+        }
+        self.poll_workers(now);
+        if out.quit_due {
+            self.handle_quit_due();
+        }
+    }
+
+    pub fn menu_tick(&mut self, edges: &[crate::input::KeyEdge], now: u64) -> (bool, MenuEffects) {
+        self.ui.now = now;
+        let typing = self.chat.typing;
+        let console_open = self.console.is_open();
+        for edge in edges {
+            let was_open = self.menu.open;
+            self.menu.on_key(
+                edge.vk,
+                !edge.down,
+                false,
+                now,
+                typing,
+                console_open,
+                &mut self.lobby,
+                &self.resources,
+            );
+            if !was_open && self.menu.open {
+                self.refresh_menu_devices();
+            }
+        }
+        self.menu.watch(now);
+        if self.lobby.want_menu {
+            self.lobby.want_menu = false;
+            if !self.menu.open && !self.chat.typing && !self.console.is_open() {
+                self.open_menu(SERVERS_PAGE, now);
+            }
+        }
+        let block = self.menu.active();
+        let key_still_down = self.menu.closing_key != 0
+            && crate::input::raw_key_state(self.menu.closing_key as i32) < 0;
+        self.menu.finish_closing(key_still_down);
+        let effects = self.handle_menu_events();
+        self.sync_menu_settings();
+        (block, effects)
+    }
+
+    pub fn step_offline(&mut self, now: u64, env: &mut dyn HostEnv) -> ShellOutcome {
+        self.ui.now = now;
+        let mut outcome = ShellOutcome::default();
+        let actions = self.host.step(now, env);
+        let applied = self.apply_actions(actions, now);
+        merge_outcome(&mut outcome, applied);
+        self.sync_settings();
+        self.refresh_names(env);
+        self.world_ready = env.world_ready();
+        self.join_progress = self.link.runtime().join_progress(now);
+        self.update_join(now);
+        self.sync_link(now);
+        self.update_hud_state(env);
+        outcome
     }
 
     fn refresh_hud(&mut self, now: u64, env: &dyn HostEnv) {
@@ -1594,5 +1938,207 @@ mod tests {
         env.health.set(None);
         s.step(12_600, &mut env);
         assert_eq!(s.link.runtime().sent_health(), Some(60));
+    }
+
+    fn edge(vk: u32, down: bool) -> crate::input::KeyEdge {
+        crate::input::KeyEdge {
+            vk,
+            scan: 0,
+            alt: false,
+            down,
+        }
+    }
+
+    fn server(group: &str, label: &str, addr: &str, locked: bool) -> vimp_client::serverlist::Server {
+        vimp_client::serverlist::Server {
+            group: group.to_string(),
+            label: label.to_string(),
+            addr: addr.to_string(),
+            online: true,
+            same: true,
+            locked,
+            name: format!("{label} RP"),
+            players: 10,
+            max: 64,
+            ping: 5,
+            official: group == "public",
+        }
+    }
+
+    #[test]
+    fn refresh_worker_result_updates_the_list_and_logs_the_read() {
+        let mut s = shell();
+        s.lobby.on = true;
+        assert!(s.lobby.begin_refresh());
+        let (tx, rx) = mpsc::channel();
+        tx.send(crate::lobby_os::RefreshDone {
+            list: vec![server("public", "Big", "1.2.3.4:7788", false)],
+            error: String::new(),
+        })
+        .unwrap();
+        s.refresh_rx = Some(rx);
+        s.poll_workers(500);
+        assert!(s.refresh_rx.is_none());
+        assert!(!s.lobby.reading);
+        assert_eq!(s.lobby.read_at, 500);
+        assert_eq!(s.lobby.list.len(), 1);
+        assert_eq!(s.lobby.list[0].addr, "1.2.3.4:7788");
+        let logs = s.take_logs();
+        assert_eq!(logs, vec!["lobby: server list read: 1 servers".to_string()]);
+
+        assert!(s.lobby.begin_refresh());
+        let (tx, rx) = mpsc::channel();
+        tx.send(crate::lobby_os::RefreshDone {
+            list: Vec::new(),
+            error: String::new(),
+        })
+        .unwrap();
+        s.refresh_rx = Some(rx);
+        s.poll_workers(700);
+        assert_eq!(s.lobby.error, "no servers found");
+        let logs = s.take_logs();
+        assert_eq!(
+            logs,
+            vec!["lobby: server list read: 0 servers, no servers found".to_string()]
+        );
+    }
+
+    #[test]
+    fn start_worker_success_schedules_quit_and_failure_sets_the_fail_notice() {
+        let mut s = shell();
+        s.lobby.starting = true;
+        s.start_addr = Some("1.2.3.4:7788".into());
+        let (tx, rx) = mpsc::channel();
+        tx.send(crate::lobby_os::StartDone {
+            addr: "1.2.3.4:7788".into(),
+            process: Some(42),
+            why: String::new(),
+        })
+        .unwrap();
+        s.start_rx = Some(rx);
+        s.poll_workers(1000);
+        assert!(s.start_rx.is_none());
+        assert!(!s.lobby.starting);
+        assert_eq!(s.switch_process, Some(42));
+        assert_eq!(s.lobby.quit_at, 2500);
+        assert!(s.start_addr.is_none());
+        let logs = s.take_logs();
+        assert_eq!(
+            logs,
+            vec![
+                "lobby: 1.2.3.4:7788 picked: launcher started; check vimp-switch.log for its next steps"
+                    .to_string()
+            ]
+        );
+
+        s.lobby.starting = true;
+        s.start_addr = Some("5.6.7.8:7788".into());
+        let (tx, rx) = mpsc::channel();
+        tx.send(crate::lobby_os::StartDone {
+            addr: "5.6.7.8:7788".into(),
+            process: None,
+            why: "vimp.exe did not start".into(),
+        })
+        .unwrap();
+        s.start_rx = Some(rx);
+        s.poll_workers(1100);
+        assert!(!s.lobby.starting);
+        assert_eq!(s.lobby.fail, "vimp.exe did not start");
+        let logs = s.take_logs();
+        assert_eq!(
+            logs,
+            vec!["lobby: cannot start the game on 5.6.7.8:7788: vimp.exe did not start".to_string()]
+        );
+        s.lobby_frame(1200, false);
+        assert!(s
+            .ui
+            .notices
+            .iter()
+            .any(|n| n.strong == "Servers" && n.rest == "vimp.exe did not start" && n.colour == s.ui.theme.danger));
+        assert!(s.lobby.fail.is_empty());
+    }
+
+    #[test]
+    fn menu_tick_opens_on_the_menu_key_refreshes_devices_and_holds_after_closing() {
+        let mut s = shell();
+        s.lobby.on = true;
+        s.lobby.read_at = 1000;
+        let (block, _) = s.menu_tick(&[edge(0x71, true)], 1000);
+        assert!(block);
+        assert!(s.menu.open);
+        assert_eq!(s.menu.page, SERVERS_PAGE);
+        assert!(s.menu.active());
+
+        s.menu_tick(&[edge(0x71, false)], 1016);
+        assert!(s.menu.open);
+        let (block, effects) = s.menu_tick(&[edge(0x71, true)], 1032);
+        assert!(block);
+        assert!(!s.menu.open);
+        assert_eq!(effects.hear_self, Some(false));
+        assert!(s.menu.active());
+        let mut closed_at = 1032;
+        for step in 0..9 {
+            closed_at = 1048 + step * 16;
+            let (block, _) = s.menu_tick(&[], closed_at);
+            assert!(block, "still holding on step {step}");
+        }
+        let (block, _) = s.menu_tick(&[], closed_at + 16);
+        assert!(!block);
+        assert!(!s.menu.active());
+    }
+
+    #[test]
+    fn lobby_frame_auto_opens_the_servers_page_once_when_the_world_is_up() {
+        let mut s = shell();
+        s.lobby.on = true;
+        s.lobby.read_at = 900;
+        s.lobby_frame(1000, true);
+        assert!(s.lobby.auto_opened);
+        assert!(s.lobby.want_menu);
+        s.menu_tick(&[], 1000);
+        assert!(!s.lobby.want_menu);
+        assert!(s.menu.open);
+        assert_eq!(s.menu.page, SERVERS_PAGE);
+        let view = s.menu.view(1000, &s.lobby, &s.resources);
+        assert_eq!(view.title, "SERVERS");
+        assert_eq!(view.rows[0].value, "Refresh");
+
+        s.menu_tick(&[edge(0x1B, true)], 1016);
+        assert!(!s.menu.open);
+        let mut now = 1032;
+        for _ in 0..9 {
+            s.menu_tick(&[], now);
+            now += 16;
+        }
+        s.menu_tick(&[], now);
+        assert!(!s.menu.active());
+        s.lobby_frame(2000, true);
+        assert!(!s.lobby.want_menu);
+        assert!(!s.menu.open);
+    }
+
+    #[test]
+    fn pressing_a_locked_server_shows_the_password_notice_and_keeps_the_menu_open() {
+        let mut s = shell();
+        s.lobby.on = true;
+        s.lobby.read_at = 1000;
+        s.lobby.list = vec![
+            server("saved", "Home", "127.0.0.1:7788", false),
+            server("public", "Locked", "2.2.2.2:7788", true),
+        ];
+        s.menu_tick(&[edge(0x71, true)], 1000);
+        assert!(s.menu.open);
+        s.menu_tick(&[edge(0x28, true)], 1016);
+        s.menu_tick(&[edge(0x28, true)], 1032);
+        s.menu_tick(&[edge(0x0D, true)], 1048);
+        assert!(s.menu.open);
+        assert!(s
+            .ui
+            .notices
+            .iter()
+            .any(|n| n.strong == "Servers"
+                && n.rest == "Locked RP has a password: join it from the VI:MP window"
+                && n.colour == s.ui.theme.warn), "{:?}", s.ui.notices);
+        assert!(s.lobby.armed.is_empty());
     }
 }

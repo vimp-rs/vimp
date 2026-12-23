@@ -5,6 +5,8 @@ pub mod detour;
 pub mod exports;
 pub mod fiber;
 pub mod input;
+#[cfg(windows)]
+pub mod lobby_os;
 pub mod log;
 pub mod natives;
 pub mod overlay;

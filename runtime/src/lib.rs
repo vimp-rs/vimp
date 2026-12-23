@@ -11,6 +11,7 @@ pub mod host;
 pub mod keyheld;
 pub mod kvp_namespace;
 pub mod lobby;
+pub mod menu;
 pub mod mouseblock;
 pub mod netlost;
 pub mod nui_device_diag;

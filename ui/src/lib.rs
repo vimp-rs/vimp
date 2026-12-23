@@ -1,6 +1,7 @@
 pub mod draw;
 pub mod hud;
 pub mod line;
+pub mod menu;
 pub mod metrics;
 pub mod palette;
 pub mod resmon;
@@ -15,6 +16,7 @@ pub use hud::{
     ListOutput, ListRow, Projection, TagInput, DESIGN_H, DESIGN_W, MAX_LIST_ROWS, MIRROR_ID, PLAYER_KIND,
 };
 pub use line::{char_count, clean_paste, History, LineEdit};
+pub use menu::{menu, MenuRow, MenuView};
 pub use metrics::{measure, plain_measure, ApproxMetrics, Metrics};
 pub use palette::{Align, Color, Font, TextStyle, Theme};
 pub use resmon::{mem_text, ms_text, resmon_panel, ResmonRow, ResmonTable, ResmonView};

@@ -272,4 +272,9 @@ impl UiState {
         let mut p = self.painter(list);
         resmon_panel(&mut p, view);
     }
+
+    pub fn draw_menu(&self, list: &mut DrawList, view: &crate::menu::MenuView) {
+        let mut p = self.painter(list);
+        crate::menu::menu(&mut p, view);
+    }
 }

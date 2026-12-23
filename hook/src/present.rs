@@ -80,7 +80,7 @@ pub fn process_console_keys(
     texts: &[String],
     mods: Mods,
 ) -> ConsoleTick {
-    let (mut tick, submits) = scan_console_keys(console, edges, texts, mods);
+    let (mut tick, submits) = scan_console_keys(console, edges, texts, mods, VK_F8);
     for line in submits {
         if let Some(command) = console.run_line(&line) {
             tick.commands.push(command);
@@ -95,7 +95,17 @@ pub fn process_console_keys_host(
     texts: &[String],
     mods: Mods,
 ) -> (ConsoleTick, Vec<String>) {
-    scan_console_keys(console, edges, texts, mods)
+    scan_console_keys(console, edges, texts, mods, VK_F8)
+}
+
+pub fn process_console_keys_host_key(
+    console: &mut Console,
+    edges: &[KeyEdge],
+    texts: &[String],
+    mods: Mods,
+    toggle_vk: u32,
+) -> (ConsoleTick, Vec<String>) {
+    scan_console_keys(console, edges, texts, mods, toggle_vk)
 }
 
 fn scan_console_keys(
@@ -103,12 +113,13 @@ fn scan_console_keys(
     edges: &[KeyEdge],
     texts: &[String],
     mods: Mods,
+    toggle_vk: u32,
 ) -> (ConsoleTick, Vec<String>) {
     let mut pass = Vec::new();
     let mut block = false;
     let mut submits = Vec::new();
     for (index, edge) in edges.iter().enumerate() {
-        if edge.vk == VK_F8 {
+        if edge.vk == toggle_vk {
             block = true;
             if edge.down {
                 let event = console.handle_key(ConsoleKey::Toggle, mods);
@@ -124,10 +135,12 @@ fn scan_console_keys(
                     shift: mods.shift,
                     alt: edge.alt,
                 };
-                let key = console_key(edge.vk).or_else(|| {
-                    (mods.ctrl && !edge.alt && (edge.vk as u8).is_ascii_uppercase())
-                        .then_some(ConsoleKey::Char(edge.vk as u8 as char))
-                });
+                let key = console_key(edge.vk)
+                    .filter(|key| !matches!(key, ConsoleKey::Toggle))
+                    .or_else(|| {
+                        (mods.ctrl && !edge.alt && (edge.vk as u8).is_ascii_uppercase())
+                            .then_some(ConsoleKey::Char(edge.vk as u8 as char))
+                    });
                 if let Some(key) = key {
                     let event = console.handle_key(key, edge_mods);
                     handle_event(console, event, &mut submits);
@@ -233,6 +246,34 @@ pub fn compose_client_scene(
         }
     }
     client.ui.begin(viewport.width, viewport.height, now);
+    if client.lobby.on {
+        let mut hud = DrawList::new(client.ui.view);
+        client.ui.draw_notices(&mut hud);
+        let reason = client.menu.value("menu_key");
+        let reason = if reason.is_empty() { "F2" } else { reason };
+        let badge = BadgeView {
+            link: 5,
+            server: String::new(),
+            name: client.link.runtime().config.client.name.clone(),
+            reason: reason.to_string(),
+            ping: 0,
+            ver: format!("v{}", crate::client::VERSION),
+            ver_warn: false,
+        };
+        client.ui.draw_badge(&mut hud, &badge);
+        if client.menu.open {
+            let view = client.menu.view(now, &client.lobby, &client.resources);
+            client.ui.draw_menu(&mut hud, &view);
+        }
+        scene.extend_draw_list(&hud);
+        if client.console.is_open() {
+            let list = client
+                .console
+                .render(viewport, &client.ui.theme, client.ui.metrics(), now);
+            scene.extend_draw_list(&list);
+        }
+        return scene;
+    }
     let mut hud = DrawList::new(client.ui.view);
     let runtime = client.link.runtime();
     let server_ui = *runtime.server_ui();
@@ -371,6 +412,10 @@ pub fn compose_client_scene(
         if let Some(badge) = &badge_view {
             ui.draw_badge(&mut hud, badge);
         }
+    }
+    if client.menu.open {
+        let view = client.menu.view(now, &client.lobby, &client.resources);
+        ui.draw_menu(&mut hud, &view);
     }
     scene.extend_draw_list(&hud);
     if client.console.is_open() {
@@ -530,6 +575,8 @@ fn hud_visible(client: &ClientShell, now: u64) -> bool {
                 && !client.hud.remotes.is_empty()
                 && !tag_order(&client.hud.remotes, client.hud.me_pos).is_empty()));
     client.console.is_open()
+        || client.menu.active()
+        || client.lobby.on
         || client.chat.typing
         || client.host.settings.fps
         || runtime.resmon().on
@@ -1213,5 +1260,73 @@ mod tests {
         assert!(joining.link.runtime_mut().on_datagram(&welcome, 100));
         assert!(joining.update_join(100));
         assert!(hud_visible(&joining, 100));
+    }
+
+    #[test]
+    fn host_console_keys_use_the_configured_toggle_key() {
+        let mut console = Console::new();
+        let (tick, submits) = process_console_keys_host_key(
+            &mut console,
+            &[edge(0x70, true)],
+            &[String::new()],
+            Mods::default(),
+            0x70,
+        );
+        assert!(console.is_open());
+        assert!(tick.block);
+        assert!(tick.pass.is_empty());
+        assert!(submits.is_empty());
+        let (tick, _) = process_console_keys_host_key(
+            &mut console,
+            &[edge(VK_F8, true)],
+            &[String::new()],
+            Mods::default(),
+            0x70,
+        );
+        assert!(console.is_open());
+        assert!(tick.block);
+        let (tick, _) = process_console_keys_host_key(
+            &mut console,
+            &[edge(0x70, true)],
+            &[String::new()],
+            Mods::default(),
+            0x70,
+        );
+        assert!(!console.is_open());
+        assert!(tick.block);
+    }
+
+    #[test]
+    fn offline_scene_draws_the_offline_badge_notices_menu_and_console() {
+        let viewport = Viewport::new(1600, 900, 1.0);
+        let mut client = ClientShell::offline(
+            RuntimeConfig::new("Ana"),
+            Box::new(ApproxMetrics),
+            Box::new(MemoryClipboard::default()),
+        );
+        client.ui.set_link(5);
+        assert!(!hud_visible(&client, 0));
+        client.lobby.on = true;
+        client.lobby.read_at = 100;
+        client.ui.now = 0;
+        client.ui.notice("Servers", "vimp.exe did not start", client.ui.theme.danger);
+        client.ui.now = 100;
+        client.menu.open(2, 100, &mut client.lobby);
+        client.console.open();
+        assert!(hud_visible(&client, 100));
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 100);
+        let texts = scene_texts(&scene);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Offline") && t.contains("F2") && t.contains("servers")),
+            "{texts:?}"
+        );
+        assert!(texts.contains(&"Ana"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("0.3.8-beta.2")), "{texts:?}");
+        assert!(texts.contains(&"vimp.exe did not start"), "{texts:?}");
+        assert!(texts.contains(&"SERVERS"), "{texts:?}");
+        assert!(texts.contains(&"REFRESH"), "{texts:?}");
+        assert!(texts.contains(&"CONSOLE"), "{texts:?}");
     }
 }
