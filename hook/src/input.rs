@@ -228,13 +228,24 @@ mod windows {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::SystemInformation::GetTickCount64;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MapVirtualKeyW};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, GetKeyboardLayout, GetKeyState, MapVirtualKeyW, ToUnicodeEx,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
     const ERROR_SUCCESS: u32 = 0;
     const VK_MENU: i32 = 0x12;
     const VK_INSERT: u32 = 0x2D;
     const MAPVK_VK_TO_VSC: u32 = 0;
+
+    const VK_CONTROL: i32 = 0x11;
+    const VK_CAPITAL: i32 = 0x14;
+    const VK_NUMLOCK: i32 = 0x90;
+    const VK_SCROLL: i32 = 0x91;
+    const KEYSTATE_DOWN: u8 = 0x80;
+    const KEYSTATE_TOGGLED: u8 = 0x01;
+    const TOUNICODE_NO_STATE_CHANGE: u32 = 0x4;
+    const MODIFIER_KEYS: [i32; 10] = [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B];
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -385,6 +396,47 @@ mod windows {
         block.end_frame(unsafe { GetTickCount64() });
     }
 
+    pub fn ctrl_down() -> bool {
+        raw_key_state(VK_CONTROL) < 0
+    }
+
+    fn keyboard_state() -> [u8; 256] {
+        let mut state = [0u8; 256];
+        for vk in MODIFIER_KEYS {
+            if raw_key_state(vk) < 0 {
+                state[vk as usize] |= KEYSTATE_DOWN;
+            }
+        }
+        for vk in [VK_CAPITAL, VK_NUMLOCK, VK_SCROLL] {
+            if unsafe { GetKeyState(vk) } & i16::from(KEYSTATE_TOGGLED) != 0 {
+                state[vk as usize] |= KEYSTATE_TOGGLED;
+            }
+        }
+        state
+    }
+
+    pub fn key_text(vk: u32, scan: u8) -> String {
+        let state = keyboard_state();
+        let layout = unsafe { GetKeyboardLayout(0) };
+        let mut buf = [0u16; 8];
+        let written = unsafe {
+            ToUnicodeEx(
+                vk,
+                u32::from(scan),
+                state.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+                TOUNICODE_NO_STATE_CHANGE,
+                layout,
+            )
+        };
+        if written > 0 {
+            String::from_utf16_lossy(&buf[..written as usize])
+        } else {
+            String::new()
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct KeyEdge {
         pub vk: u32,
@@ -431,7 +483,9 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub use windows::{end_frame, poll_edges, poll_pads, raw_key_state, start, KeyEdge};
+pub use windows::{
+    ctrl_down, end_frame, key_text, poll_edges, poll_pads, raw_key_state, start, KeyEdge,
+};
 
 #[cfg(test)]
 mod tests {

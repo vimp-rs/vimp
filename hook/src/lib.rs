@@ -11,6 +11,8 @@ pub mod pattern;
 pub mod pe;
 pub mod plugin;
 #[cfg(windows)]
+pub mod present;
+#[cfg(windows)]
 pub mod process;
 pub mod schedule;
 #[cfg(windows)]

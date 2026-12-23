@@ -2299,6 +2299,8 @@ name = "vimp-hook"
 version = "0.1.0"
 dependencies = [
  "iced-x86",
+ "vimp-present",
+ "vimp-ui",
  "windows-sys 0.61.2",
 ]
 
@@ -2318,6 +2320,15 @@ dependencies = [
  "vimp-bot",
  "vimp-proto",
  "vimp-server",
+]
+
+[[package]]
+name = "vimp-present"
+version = "0.1.0"
+dependencies = [
+ "vimp-ui",
+ "windows",
+ "windows-numerics",
 ]
 
 [[package]]

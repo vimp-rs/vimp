@@ -9,6 +9,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 iced-x86 = "1.22"
+vimp-present = { path = "../present" }
+vimp-ui = { path = "../ui" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

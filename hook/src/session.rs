@@ -1,22 +1,24 @@
 use crate::api::{
     KeyboardHandler, ScriptMain, VhPad, GET_FRAME_COUNT, GET_ID_OF_THIS_THREAD, HOOK_VERSION,
-    KNOWN_BUILD, NATIVE_RET_CELLS, PLAYER_PED_ID,
+    KNOWN_BUILD, NATIVE_RET_CELLS, PLAYER_PED_ID, VH_BLOCK_KEYBOARD, VH_BLOCK_PAD_NAV,
 };
 use crate::detour::RawDetour;
 use crate::fiber::{self, ScriptRegistry};
 use crate::input::{self, BlockState, PadPoller};
 use crate::natives::{self, Invoker, NativeContext, NativeHandler};
-use crate::overlay::OverlayState;
+use crate::overlay::{OverlayItem, OverlayState};
 use crate::pe::PeImage;
 use crate::plugin::{self, Plugin};
+use crate::present::{self, PresentHost};
 use crate::schedule::ThreadElection;
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
+use vimp_present::{Console, TextMetrics};
 use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
@@ -87,6 +89,10 @@ pub struct App {
     pub game_size: AtomicUsize,
     pub game_build: AtomicU32,
     pub tick: Mutex<TickGate>,
+    pub console: Mutex<Console>,
+    pub metrics: TextMetrics,
+    pub log_cursor: AtomicU64,
+    pub present: Mutex<PresentHost>,
 }
 
 static APP: OnceLock<App> = OnceLock::new();
@@ -111,7 +117,23 @@ pub fn app() -> &'static App {
         game_size: AtomicUsize::new(0),
         game_build: AtomicU32::new(0),
         tick: Mutex::new(TickGate::default()),
+        console: Mutex::new(Console::new()),
+        metrics: TextMetrics::new(),
+        log_cursor: AtomicU64::new(0),
+        present: Mutex::new(PresentHost::new()),
     })
+}
+
+fn render_frame(app: &App, now: u64) {
+    let (items, textures): (Vec<OverlayItem>, Vec<PathBuf>) = {
+        let Ok(mut overlay) = app.overlay.lock() else {
+            return;
+        };
+        overlay.append_toasts(now);
+        overlay.end_frame();
+        (overlay.published().to_vec(), overlay.textures().to_vec())
+    };
+    present::render_overlay(app, &items, &textures, now);
 }
 
 #[derive(Clone, Copy)]
@@ -346,9 +368,28 @@ fn tick_guarded(info: TickInfo) {
         let mut pads = app.pads.lock().unwrap();
         input::poll_edges(&mut keys.was_down, &mut pads)
     };
-    if !edges.is_empty() {
+    let ctrl = input::ctrl_down();
+    let texts: Vec<String> = edges
+        .iter()
+        .map(|edge| {
+            if edge.down && !ctrl && !edge.alt {
+                input::key_text(edge.vk, edge.scan)
+            } else {
+                String::new()
+            }
+        })
+        .collect();
+    let console_tick = {
+        let mut console = app.console.lock().unwrap();
+        present::feed_logs(&mut console, &app.log_cursor);
+        present::process_console_keys(&mut console, &edges, &texts, ctrl)
+    };
+    if console_tick.block {
+        app.block.request(VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV);
+    }
+    if !console_tick.pass.is_empty() {
         let handlers = app.keyboard.lock().unwrap().clone();
-        for edge in edges {
+        for edge in console_tick.pass {
             let alt = i32::from(edge.alt);
             let up = i32::from(!edge.down);
             for &handler in &handlers {
@@ -366,11 +407,7 @@ fn tick_guarded(info: TickInfo) {
         reload_plugins();
     }
     let end_now = unsafe { GetTickCount64() };
-    {
-        let mut overlay = app.overlay.lock().unwrap();
-        overlay.append_toasts(end_now);
-        overlay.end_frame();
-    }
+    render_frame(app, end_now);
     input::end_frame(&app.block);
     app.tick_thread.store(0, Ordering::Release);
 }

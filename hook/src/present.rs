@@ -1,0 +1,521 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use vimp_present::{Console, ConsoleEvent, ConsoleKey, ConsoleKind, Presenter, RawHwnd, Scene};
+use vimp_ui::metrics::Metrics;
+use vimp_ui::{Theme, Viewport};
+
+use crate::input::KeyEdge;
+use crate::log::Level;
+use crate::overlay::OverlayItem;
+use crate::session::App;
+
+const VK_F8: u32 = 0x77;
+const VK_ESCAPE: u32 = 0x1B;
+const VK_RETURN: u32 = 0x0D;
+const VK_BACK: u32 = 0x08;
+const VK_TAB: u32 = 0x09;
+const VK_PRIOR: u32 = 0x21;
+const VK_NEXT: u32 = 0x22;
+const VK_END: u32 = 0x23;
+const VK_HOME: u32 = 0x24;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_DELETE: u32 = 0x2E;
+const VK_L: u32 = 0x4C;
+
+pub const CONSOLE_HELP: &str = "console commands: clear, help";
+
+#[derive(Debug)]
+pub struct ConsoleTick {
+    pub pass: Vec<KeyEdge>,
+    pub block: bool,
+}
+
+pub fn console_key(vk: u32, ctrl: bool) -> Option<ConsoleKey> {
+    Some(match vk {
+        VK_F8 => ConsoleKey::Toggle,
+        VK_ESCAPE => ConsoleKey::Escape,
+        VK_RETURN => ConsoleKey::Enter,
+        VK_BACK => ConsoleKey::Backspace,
+        VK_DELETE => ConsoleKey::Delete,
+        VK_LEFT => ConsoleKey::Left,
+        VK_RIGHT => ConsoleKey::Right,
+        VK_UP => ConsoleKey::Up,
+        VK_DOWN => ConsoleKey::Down,
+        VK_HOME => ConsoleKey::Home,
+        VK_END => ConsoleKey::End,
+        VK_PRIOR => ConsoleKey::PageUp,
+        VK_NEXT => ConsoleKey::PageDown,
+        VK_TAB => ConsoleKey::Tab,
+        VK_L if ctrl => ConsoleKey::Clear,
+        _ => return None,
+    })
+}
+
+pub fn run_command(console: &mut Console, line: &str) {
+    let mut words = line.split_whitespace();
+    let Some(command) = words.next() else {
+        return;
+    };
+    match command.to_ascii_lowercase().as_str() {
+        "clear" => console.clear(),
+        "help" => {
+            console.output(CONSOLE_HELP);
+            if let Some(topic) = words.next() {
+                console.output(&format!("no help for {topic}"));
+            }
+        }
+        other => console.error(&format!("unknown command: {other} (try help)")),
+    }
+}
+
+pub fn process_console_keys(
+    console: &mut Console,
+    edges: &[KeyEdge],
+    texts: &[String],
+    ctrl: bool,
+) -> ConsoleTick {
+    let mut pass = Vec::new();
+    let mut block = false;
+    for (index, edge) in edges.iter().enumerate() {
+        if edge.vk == VK_F8 {
+            block = true;
+            if edge.down {
+                console.handle_key(ConsoleKey::Toggle, ctrl);
+            }
+            continue;
+        }
+        if console.is_open() {
+            block = true;
+            if edge.down {
+                if let Some(key) = console_key(edge.vk, ctrl) {
+                    match console.handle_key(key, ctrl) {
+                        Some(ConsoleEvent::Submit(command)) => run_command(console, &command),
+                        Some(ConsoleEvent::Opened | ConsoleEvent::Closed) => {}
+                        None => {}
+                    }
+                } else if !ctrl && !edge.alt {
+                    if let Some(text) = texts.get(index) {
+                        for ch in text.chars() {
+                            console.handle_key(ConsoleKey::Char(ch), false);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        pass.push(*edge);
+    }
+    if console.is_open() {
+        block = true;
+    }
+    ConsoleTick { pass, block }
+}
+
+pub fn compose_scene(
+    viewport: Viewport,
+    items: &[OverlayItem],
+    textures: &[PathBuf],
+    console: &Console,
+    theme: &Theme,
+    metrics: &dyn Metrics,
+    now: u64,
+) -> Scene {
+    let mut scene = Scene::new(viewport);
+    scene.set_textures(textures.to_vec());
+    for item in items {
+        match item {
+            OverlayItem::Rect { x, y, w, h, rgba } => {
+                scene.push_overlay_rect(*x, *y, *w, *h, *rgba);
+            }
+            OverlayItem::Text {
+                text,
+                x,
+                y,
+                size,
+                rgba,
+                align,
+            } => {
+                scene.push_overlay_text(text, *x, *y, *size, *rgba, *align);
+            }
+            OverlayItem::Image {
+                texture,
+                x,
+                y,
+                w,
+                h,
+                opacity,
+            } => {
+                scene.push_overlay_image(*texture, *x, *y, *w, *h, *opacity);
+            }
+        }
+    }
+    if console.is_open() {
+        let list = console.render(viewport, theme, metrics, now);
+        scene.extend_draw_list(&list);
+    }
+    scene
+}
+
+fn log_kind(level: Level) -> ConsoleKind {
+    match level {
+        Level::Info => ConsoleKind::Log,
+        Level::Warn => ConsoleKind::Warning,
+        Level::Error => ConsoleKind::Error,
+    }
+}
+
+pub fn feed_logs(console: &mut Console, cursor: &AtomicU64) {
+    let start = cursor.load(Ordering::Relaxed);
+    let (entries, next) = crate::log::since(start);
+    if entries.is_empty() && next == start {
+        return;
+    }
+    for (level, text) in entries {
+        console.push_line(log_kind(level), &text);
+    }
+    cursor.store(next, Ordering::Relaxed);
+}
+
+pub struct PresentHost {
+    presenter: Option<Presenter>,
+    unavailable: bool,
+    last_error: Option<String>,
+}
+
+impl Default for PresentHost {
+    fn default() -> Self {
+        PresentHost::new()
+    }
+}
+
+impl PresentHost {
+    pub fn new() -> Self {
+        PresentHost {
+            presenter: None,
+            unavailable: false,
+            last_error: None,
+        }
+    }
+
+    pub fn hide(&mut self) {
+        if let Some(presenter) = self.presenter.as_mut() {
+            presenter.hide();
+        }
+    }
+
+    pub fn render(&mut self, game: RawHwnd, scene: &Scene) {
+        if self.unavailable {
+            return;
+        }
+        if self.presenter.is_none() {
+            match Presenter::new() {
+                Ok(presenter) => {
+                    crate::logf!("overlay presenter ready: Direct2D, DirectWrite and WIC");
+                    self.presenter = Some(presenter);
+                }
+                Err(err) => {
+                    self.unavailable = true;
+                    crate::logerror!("overlay presenter unavailable: {err}");
+                    return;
+                }
+            }
+        }
+        let Some(presenter) = self.presenter.as_mut() else {
+            return;
+        };
+        match presenter.render(game, scene) {
+            Ok(()) => {
+                if self.last_error.take().is_some() {
+                    crate::logf!("overlay rendering recovered");
+                }
+            }
+            Err(err) => {
+                let message = err.to_string();
+                if self.last_error.as_deref() != Some(message.as_str()) {
+                    crate::logerror!("overlay render failed: {message}");
+                    self.last_error = Some(message);
+                }
+            }
+        }
+    }
+}
+
+pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], now: u64) {
+    let console_open = app.console.lock().map(|console| console.is_open()).unwrap_or(false);
+    let Ok(mut host) = app.present.lock() else {
+        return;
+    };
+    if items.is_empty() && !console_open {
+        host.hide();
+        return;
+    }
+    let Some(game) = vimp_present::find_game_window() else {
+        host.hide();
+        return;
+    };
+    let Some((_, _, width, height)) = vimp_present::game_client_area(game) else {
+        host.hide();
+        return;
+    };
+    let viewport = Viewport::new(width, height, 1.0);
+    let scene = {
+        let Ok(console) = app.console.lock() else {
+            return;
+        };
+        compose_scene(viewport, items, textures, &console, &Theme::default(), &app.metrics, now)
+    };
+    host.render(game, &scene);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vimp_ui::ApproxMetrics;
+
+    fn edge(vk: u32, down: bool) -> KeyEdge {
+        KeyEdge {
+            vk,
+            scan: 0,
+            alt: false,
+            down,
+        }
+    }
+
+    #[test]
+    fn compose_scene_scales_overlay_and_puts_the_console_on_top() {
+        let viewport = Viewport::new(1600, 900, 1.0);
+        let items = vec![
+            OverlayItem::Rect {
+                x: 0.1,
+                y: 0.1,
+                w: 0.2,
+                h: 0.2,
+                rgba: 0xFF0000FF,
+            },
+            OverlayItem::Text {
+                text: "hud".into(),
+                x: 0.0,
+                y: 0.5,
+                size: 0.04,
+                rgba: 0x00FF00FF,
+                align: 0,
+            },
+        ];
+        let textures = vec![PathBuf::from("a.png")];
+        let mut console = Console::new();
+        let closed = compose_scene(
+            viewport,
+            &items,
+            &textures,
+            &console,
+            &Theme::default(),
+            &ApproxMetrics,
+            0,
+        );
+        assert_eq!(closed.viewport(), viewport);
+        assert_eq!(closed.textures(), &textures[..]);
+        assert_eq!(closed.len(), 2);
+        assert!(matches!(
+            &closed.items()[0],
+            vimp_present::Item::Rect { x, y, w, h, .. }
+                if *x == 160.0 && *y == 90.0 && *w == 320.0 && *h == 180.0
+        ));
+        console.open();
+        console.log("first line");
+        let open = compose_scene(
+            viewport,
+            &items,
+            &textures,
+            &console,
+            &Theme::default(),
+            &ApproxMetrics,
+            0,
+        );
+        assert!(open.len() > closed.len());
+        let overlay_only = compose_scene(
+            viewport,
+            &items,
+            &[],
+            &Console::new(),
+            &Theme::default(),
+            &ApproxMetrics,
+            0,
+        );
+        assert_eq!(&open.items()[..overlay_only.len()], overlay_only.items());
+        assert!(open.items()[overlay_only.len()..].iter().any(
+            |item| matches!(item, vimp_present::Item::Text(run) if run.text == "CONSOLE")
+        ));
+        assert!(open.items()[overlay_only.len()..].iter().any(
+            |item| matches!(item, vimp_present::Item::Text(run) if run.text == "first line")
+        ));
+    }
+
+    #[test]
+    fn closed_console_passes_keys_and_f8_opens_and_blocks() {
+        let mut console = Console::new();
+        let edges = [edge(0x41, true), edge(0x41, false)];
+        let texts = ["a".to_string(), String::new()];
+        let tick = process_console_keys(&mut console, &edges, &texts, false);
+        assert!(!tick.block);
+        assert_eq!(tick.pass.len(), 2);
+        assert!(!console.is_open());
+
+        let f8 = [edge(VK_F8, true)];
+        let tick = process_console_keys(&mut console, &f8, &[String::new()], false);
+        assert!(tick.block);
+        assert!(tick.pass.is_empty());
+        assert!(console.is_open());
+
+        let f8_up = [edge(VK_F8, false)];
+        let tick = process_console_keys(&mut console, &f8_up, &[String::new()], false);
+        assert!(tick.block);
+        assert!(tick.pass.is_empty());
+        assert!(console.is_open());
+
+        let tick = process_console_keys(&mut console, &f8, &[String::new()], false);
+        assert!(tick.block);
+        assert!(!console.is_open());
+    }
+
+    #[test]
+    fn open_console_captures_typing_and_submits_commands() {
+        let mut console = Console::new();
+        console.open();
+        let edges = [edge(0x48, true), edge(0x49, true), edge(VK_RETURN, true)];
+        let texts = ["h".to_string(), "i".to_string(), "\r".into()];
+        let tick = process_console_keys(&mut console, &edges, &texts, false);
+        assert!(tick.block);
+        assert!(tick.pass.is_empty());
+        assert!(console.is_open());
+        assert_eq!(console.input(), "");
+        let lines: Vec<&str> = console.lines().iter().map(|line| line.text.as_str()).collect();
+        assert!(lines.contains(&"hi"));
+        assert!(lines.iter().any(|line| line.contains("unknown command: hi")), "{lines:?}");
+        let tick = process_console_keys(&mut console, &[edge(VK_ESCAPE, true)], &[String::new()], false);
+        assert!(tick.block);
+        assert!(tick.pass.is_empty());
+        assert!(!console.is_open());
+    }
+
+    #[test]
+    fn open_console_handles_editing_ctrl_l_history_and_page_keys() {
+        let mut console = Console::new();
+        console.open();
+        for i in 0..40 {
+            console.log(&format!("log {i}"));
+        }
+        let tick = process_console_keys(&mut console, &[edge(VK_PRIOR, true)], &[String::new()], false);
+        assert!(tick.block);
+        assert_eq!(console.scroll(), 8);
+        process_console_keys(&mut console, &[edge(VK_NEXT, true)], &[String::new()], false);
+        assert_eq!(console.scroll(), 0);
+
+        let keys = [
+            edge(0x41, true),
+            edge(VK_LEFT, true),
+            edge(VK_BACK, true),
+            edge(VK_DELETE, true),
+        ];
+        let texts = ["a".to_string(), String::new(), String::new(), String::new()];
+        process_console_keys(&mut console, &keys, &texts, false);
+        assert_eq!(console.input(), "");
+
+        process_console_keys(&mut console, &[edge(0x41, true)], &["a".to_string()], false);
+        process_console_keys(&mut console, &[edge(VK_RETURN, true)], &[String::new()], false);
+        process_console_keys(&mut console, &[edge(VK_UP, true)], &[String::new()], false);
+        assert_eq!(console.input(), "a");
+
+        let ctrl_edges = [edge(VK_L, true), edge(0x41, true), edge(VK_ESCAPE, true)];
+        let ctrl_texts = ["\u{c}".to_string(), "\u{1}".to_string(), String::new()];
+        let tick = process_console_keys(&mut console, &ctrl_edges, &ctrl_texts, true);
+        assert!(tick.block);
+        assert!(!console.is_open());
+        assert!(console.lines().is_empty());
+    }
+
+    #[test]
+    fn open_console_swallows_pad_and_function_keys_without_inserting() {
+        let mut console = Console::new();
+        console.open();
+        console.insert_str("ab");
+        let edges = [
+            edge(0xC3, true),
+            edge(0x25, true),
+            edge(VK_DELETE, true),
+            edge(VK_HOME, true),
+            edge(0x2D, true),
+            edge(VK_TAB, true),
+        ];
+        let texts = [String::new(), String::new(), String::new(), String::new(), "\t".into(), "\t".into()];
+        let tick = process_console_keys(&mut console, &edges, &texts, false);
+        assert!(tick.block);
+        assert!(tick.pass.is_empty());
+        assert_eq!(console.input(), "a");
+        assert_eq!(console.cursor(), 0);
+        let tick = process_console_keys(&mut console, &[edge(0x41, true)], &["A".to_string()], false);
+        assert!(tick.block);
+        assert!(tick.pass.is_empty());
+        assert_eq!(console.input(), "Aa");
+        assert_eq!(console.cursor(), 1);
+    }
+
+    #[test]
+    fn alt_and_ctrl_text_never_reaches_the_console_input() {
+        let mut console = Console::new();
+        console.open();
+        let mut alt_edge = edge(0x41, true);
+        alt_edge.alt = true;
+        process_console_keys(&mut console, &[alt_edge], &["a".to_string()], false);
+        process_console_keys(&mut console, &[edge(0x41, true)], &["\u{1}".to_string()], true);
+        assert_eq!(console.input(), "");
+    }
+
+    #[test]
+    fn commands_help_clear_and_unknown() {
+        let mut console = Console::new();
+        console.open();
+        console.log("existing");
+        run_command(&mut console, "   ");
+        assert_eq!(console.lines().len(), 1);
+        run_command(&mut console, "help");
+        assert_eq!(console.lines().back().unwrap().text, CONSOLE_HELP);
+        assert_eq!(console.lines().back().unwrap().kind, ConsoleKind::Output);
+        run_command(&mut console, "HELP plugin");
+        assert_eq!(console.lines().back().unwrap().text, "no help for plugin");
+        run_command(&mut console, "warp 9");
+        let last = console.lines().back().unwrap();
+        assert_eq!(last.kind, ConsoleKind::Error);
+        assert!(last.text.starts_with("unknown command: warp"));
+        run_command(&mut console, "clear");
+        assert!(console.lines().is_empty());
+    }
+
+    #[test]
+    fn feed_logs_drains_new_lines_once_with_levels() {
+        let mut console = Console::new();
+        let cursor = AtomicU64::new(crate::log::since(0).1);
+        crate::log::write(Level::Warn, format_args!("warn {}", 7));
+        crate::log::write(Level::Error, format_args!("bad {}", 9));
+        feed_logs(&mut console, &cursor);
+        let lines: Vec<&str> = console.lines().iter().map(|line| line.text.as_str()).collect();
+        let warn = console
+            .lines()
+            .iter()
+            .find(|line| line.text.ends_with("] warn 7"))
+            .expect("warn line");
+        assert_eq!(warn.kind, ConsoleKind::Warning);
+        let error = console
+            .lines()
+            .iter()
+            .find(|line| line.text.ends_with("] bad 9"))
+            .expect("error line");
+        assert_eq!(error.kind, ConsoleKind::Error);
+        let count = lines.len();
+        feed_logs(&mut console, &cursor);
+        assert_eq!(console.lines().len(), count);
+    }
+}
