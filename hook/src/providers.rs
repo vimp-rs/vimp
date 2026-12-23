@@ -15,6 +15,7 @@ const GET_FINAL_RENDERED_CAM_COORD: u64 = 0x13D4_BE90_ACAD_1FDA;
 const GET_FINAL_RENDERED_CAM_ROT: u64 = 0x7A22_D935_9FD9_7A42;
 const GET_FINAL_RENDERED_CAM_FOV: u64 = 0xE1AF_7095_FB50_8868;
 const GET_IS_LOADING_SCREEN_ACTIVE: u64 = 0x6F9A_64F3_8E2B_40A7;
+const IS_SCREEN_FADED_IN: u64 = 0x0430_B50D_C806_5BD9;
 const IS_SYSTEM_PAUSED: u64 = 0x720E_1FEE_B8C2_F549;
 const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
 const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
@@ -82,6 +83,8 @@ struct TickCache {
     camera: Option<Option<Cam>>,
     menu: Option<bool>,
     loadscreen: Option<bool>,
+    faded_in: Option<bool>,
+    world_ready: Option<bool>,
 }
 
 pub struct GameEnv<'a> {
@@ -181,6 +184,17 @@ impl<'a> GameEnv<'a> {
             .unwrap_or(0.0);
         Some(Cam::new(pos, rot, fov))
     }
+
+    fn faded_in(&self) -> bool {
+        if let Some(value) = self.cache.borrow().faded_in {
+            return value;
+        }
+        let value = self
+            .call(IS_SCREEN_FADED_IN, &[])
+            .is_some_and(|ret| decode_bool(&ret));
+        self.cache.borrow_mut().faded_in = Some(value);
+        value
+    }
 }
 
 impl HostEnv for GameEnv<'_> {
@@ -262,6 +276,15 @@ impl HostEnv for GameEnv<'_> {
             .call(GET_IS_LOADING_SCREEN_ACTIVE, &[])
             .is_some_and(|ret| decode_bool(&ret));
         self.cache.borrow_mut().loadscreen = Some(value);
+        value
+    }
+
+    fn world_ready(&self) -> bool {
+        if let Some(value) = self.cache.borrow().world_ready {
+            return value;
+        }
+        let value = self.ped().is_some() && !self.loadscreen() && self.faded_in();
+        self.cache.borrow_mut().world_ready = Some(value);
         value
     }
 
@@ -408,6 +431,22 @@ mod tests {
         *(*ctx).ret = 1;
     }
 
+    unsafe extern "system" fn h_loading_on(ctx: *mut NativeContext) {
+        *(*ctx).ret = 1;
+    }
+
+    unsafe extern "system" fn h_loading_off(ctx: *mut NativeContext) {
+        *(*ctx).ret = 0;
+    }
+
+    unsafe extern "system" fn h_faded_on(ctx: *mut NativeContext) {
+        *(*ctx).ret = 1;
+    }
+
+    unsafe extern "system" fn h_faded_off(ctx: *mut NativeContext) {
+        *(*ctx).ret = 0;
+    }
+
     static CLOCK_HOUR_CALLS: AtomicUsize = AtomicUsize::new(0);
     static SET_CLOCK_ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     static KILL_ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -545,6 +584,59 @@ mod tests {
         assert_eq!(env.projection(), Projection::default());
         env.set_clock(1, 2);
         env.kill();
+    }
+
+    #[test]
+    fn world_ready_needs_valid_ped_no_loading_screen_and_faded_in() {
+        let ready = Mutex::new(Invoker::new(None));
+        {
+            let mut registered = ready.lock().unwrap();
+            registered.register(PLAYER_PED_ID, h_ped);
+            registered.register(GET_IS_LOADING_SCREEN_ACTIVE, h_loading_off);
+            registered.register(IS_SCREEN_FADED_IN, h_faded_on);
+        }
+        let env = GameEnv::new("Vice".to_string(), 60, &ready);
+        assert!(env.world_ready());
+        assert!(env.world_ready());
+        assert!(!env.loadscreen());
+
+        let loading = Mutex::new(Invoker::new(None));
+        {
+            let mut registered = loading.lock().unwrap();
+            registered.register(PLAYER_PED_ID, h_ped);
+            registered.register(GET_IS_LOADING_SCREEN_ACTIVE, h_loading_on);
+            registered.register(IS_SCREEN_FADED_IN, h_faded_on);
+        }
+        assert!(!GameEnv::new("Vice".to_string(), 60, &loading).world_ready());
+
+        let faded = Mutex::new(Invoker::new(None));
+        {
+            let mut registered = faded.lock().unwrap();
+            registered.register(PLAYER_PED_ID, h_ped);
+            registered.register(GET_IS_LOADING_SCREEN_ACTIVE, h_loading_off);
+            registered.register(IS_SCREEN_FADED_IN, h_faded_off);
+        }
+        assert!(!GameEnv::new("Vice".to_string(), 60, &faded).world_ready());
+
+        let no_ped = Mutex::new(Invoker::new(None));
+        {
+            let mut registered = no_ped.lock().unwrap();
+            registered.register(PLAYER_PED_ID, h_zero_ped);
+            registered.register(GET_IS_LOADING_SCREEN_ACTIVE, h_loading_off);
+            registered.register(IS_SCREEN_FADED_IN, h_faded_on);
+        }
+        assert!(!GameEnv::new("Vice".to_string(), 60, &no_ped).world_ready());
+
+        let no_fade_native = Mutex::new(Invoker::new(None));
+        {
+            let mut registered = no_fade_native.lock().unwrap();
+            registered.register(PLAYER_PED_ID, h_ped);
+            registered.register(GET_IS_LOADING_SCREEN_ACTIVE, h_loading_off);
+        }
+        assert!(!GameEnv::new("Vice".to_string(), 60, &no_fade_native).world_ready());
+
+        let empty = Mutex::new(Invoker::new(None));
+        assert!(!GameEnv::new("Vice".to_string(), 60, &empty).world_ready());
     }
 
     #[cfg(windows)]

@@ -637,6 +637,7 @@ impl ClientShell {
         merge_outcome(&mut outcome, applied);
         self.sync_settings();
         self.refresh_names(env);
+        self.world_ready = env.world_ready();
         self.update_join(now);
         self.sync_link(now);
         self.update_hud_state(env);
@@ -679,6 +680,7 @@ mod tests {
         talkers: RefCell<Vec<u16>>,
         self_talking: Cell<bool>,
         extra_tags: RefCell<Vec<TagView>>,
+        world_ready: Cell<bool>,
     }
 
     impl TestEnv {
@@ -706,6 +708,7 @@ mod tests {
                 talkers: RefCell::new(Vec::new()),
                 self_talking: Cell::new(false),
                 extra_tags: RefCell::new(Vec::new()),
+                world_ready: Cell::new(true),
             }
         }
     }
@@ -792,6 +795,10 @@ mod tests {
 
         fn loadscreen(&self) -> bool {
             self.loadscreen.get()
+        }
+
+        fn world_ready(&self) -> bool {
+            self.world_ready.get()
         }
 
         fn voice_on(&self) -> bool {
@@ -1187,6 +1194,28 @@ mod tests {
         assert!(s.update_join(6000));
         assert!(s.update_join(6799));
         assert!(!s.update_join(6800));
+        assert!(!s.join_open());
+    }
+
+    #[test]
+    fn step_refreshes_world_ready_from_env_and_hides_join_screen_after_800ms() {
+        let mut s = shell();
+        let mut env = TestEnv::new();
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, s.link.runtime().session());
+        assert!(s.link.runtime_mut().on_datagram(&welcome, 100));
+        env.world_ready.set(false);
+        s.step(100, &mut env);
+        assert!(s.join_open());
+        assert_eq!(s.join_screen_view(100).detail, "Loading map and assets...");
+        env.world_ready.set(true);
+        s.step(200, &mut env);
+        assert!(s.join_open());
+        let view = s.join_screen_view(200);
+        assert_eq!(view.detail, "Almost there...");
+        assert!((view.progress - 0.97).abs() < 1e-6);
+        s.step(999, &mut env);
+        assert!(s.join_open());
+        s.step(1000, &mut env);
         assert!(!s.join_open());
     }
 

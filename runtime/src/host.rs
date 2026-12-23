@@ -364,6 +364,10 @@ pub trait HostEnv {
         false
     }
 
+    fn world_ready(&self) -> bool {
+        true
+    }
+
     fn voice_on(&self) -> bool {
         false
     }
