@@ -266,6 +266,7 @@ impl ClientRuntime {
         self.convars.clear();
         self.server_ui = Off::default();
         self.resmon.reset_server();
+        let _ = self.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
         let _ = self.send_blob(blob::KIND_HELLO_CHAT, &[]);
         let _ = self.send_blob(blob::KIND_HELLO_PLAYERS, &[]);
     }

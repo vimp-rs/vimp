@@ -5,7 +5,7 @@ use vimp_client::{
 };
 use vimp_net::SendError;
 use vimp_proto::{blob, Item, Msg};
-use vimp_server::{Config, Core};
+use vimp_server::{Config, Core, ScriptIn};
 use vimp_wire::handshake::{encode_accept, server_inspect_hello, HelloKind};
 use vimp_wire::{
     Frame, Item as WireItem, Kind, Reliable, FEATURE_SNAPSHOT_V3, KNOWN_FEATURES,
@@ -148,6 +148,12 @@ fn legacy_runtime_assembles_split_roster_chat_convar_and_resmon_blobs() {
     assert_eq!(chatcmd::route("car", rt.server_chat()), chatcmd::Route::ToServer);
     assert_eq!(chatcmd::route("players", rt.server_chat()), chatcmd::Route::RunHere);
 
+    let out = rt.tick(6, None);
+    let asked = out.iter().filter_map(|d| Msg::decode(d)).any(|m| {
+        matches!(m, Msg::Rel { item: Item::Blob { kind, .. }, .. } if kind == blob::KIND_HELLO_SCRIPTS)
+    });
+    assert!(asked);
+
     let mut seq = 1u32;
     let mut send_blob = |rt: &mut ClientRuntime, kind: u8, body: &[u8]| {
         for item in blob::split(kind, body) {
@@ -224,6 +230,7 @@ fn v3_runtime_sends_hello_requests_and_gates_blobs_on_gameplay_feature() {
     let mut rt = connect_fake_v3(KNOWN_FEATURES, 0);
     let out = rt.tick(10, None);
     let items = v3_item_datagrams(&out);
+    assert!(items.contains(&WireItem::Blob { kind: blob::KIND_HELLO_SCRIPTS, more: false, data: Vec::new() }));
     assert!(items.contains(&WireItem::Blob { kind: blob::KIND_HELLO_CHAT, more: false, data: Vec::new() }));
     assert!(items.contains(&WireItem::Blob { kind: blob::KIND_HELLO_PLAYERS, more: false, data: Vec::new() }));
     assert_eq!(rt.send_chat("hi"), Ok(()));
@@ -314,4 +321,63 @@ fn v3_runtime_reassembles_multi_piece_blobs_and_reports_resmon() {
     );
     assert_eq!(rt.resmon().srv.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["slow", "fast"]);
     assert_eq!(rt.resmon().srv_status, Some(blob::RESMON_OK));
+}
+
+#[test]
+fn v3_runtime_says_hello_scripts_and_gets_script_blobs_and_resmon_answers() {
+    let mut server = Core::new(Config::default());
+    let at = addr(43102);
+    let mut rt = ClientRuntime::new(RuntimeConfig::new("Ana"));
+    let probe = rt.tick(0, None);
+    server.on_datagram(at, &probe[0], 0);
+    for (to, d) in server.take_out() {
+        assert_eq!(to, at);
+        assert!(rt.on_datagram(&d, 1));
+    }
+    let id = rt.player_id().unwrap();
+    let _ = rt.take_events();
+    for d in rt.tick(10, None) {
+        server.on_datagram(at, &d, 10);
+    }
+    let ins = server.take_script_in();
+    assert!(ins.iter().any(|i| matches!(i, ScriptIn::ScriptsReady { id: x } if *x == id)), "{ins:?}");
+
+    server.send_blob(id as i32, blob::KIND_CONVAR, &blob::convar(serverui::convar_of(Part::Chat), "off"));
+    server.send_blob(id as i32, blob::KIND_DEVTOOLS, &[1]);
+    server.step(20);
+    let mut delivered = false;
+    for (to, d) in server.take_out() {
+        assert_eq!(to, at);
+        delivered |= rt.on_datagram(&d, 21);
+    }
+    assert!(delivered);
+    let events = rt.take_events();
+    assert!(
+        events.iter().any(|e| matches!(e, RuntimeEvent::ServerUiChanged { off } if off.is_off(Part::Chat))),
+        "{events:?}"
+    );
+    assert!(events.contains(&RuntimeEvent::Devtools { allowed: true }), "{events:?}");
+
+    assert!(rt.resmon_mut().command(None).starts_with("resmon: on"));
+    for d in rt.tick(1000, None) {
+        server.on_datagram(at, &d, 1000);
+    }
+    let ins = server.take_script_in();
+    assert!(ins.iter().any(|i| matches!(i, ScriptIn::Resmon { from } if *from == id)), "{ins:?}");
+    let usage = [blob::ResUsage { name: "chat".into(), ms_per_s: 0.75, peak_ms: 0.5, mem_kb: 2048 }];
+    server.send_blob(id as i32, blob::KIND_RESMON, &blob::resmon(blob::RESMON_OK, &usage));
+    server.step(1010);
+    let mut delivered = false;
+    for (to, d) in server.take_out() {
+        assert_eq!(to, at);
+        delivered |= rt.on_datagram(&d, 1011);
+    }
+    assert!(delivered);
+    let events = rt.take_events();
+    assert!(
+        events.iter().any(|e| matches!(e, RuntimeEvent::ResmonAnswer { status } if *status == blob::RESMON_OK)),
+        "{events:?}"
+    );
+    assert_eq!(rt.resmon().srv.len(), 1);
+    assert_eq!(rt.resmon().srv[0].name, "chat");
 }
