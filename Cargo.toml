@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["proto", "wire", "hook", "net", "runtime", "server", "bot", "cli", "tools/netbench"]
+members = ["proto", "wire", "hook", "net", "runtime", "ui", "server", "bot", "cli", "tools/netbench"]
 
 [profile.release]
 opt-level = 3

@@ -53,11 +53,22 @@ The existing `vimp-server` now accepts both wire protocols on the same UDP endpo
 - Deferral (`connecting`) connections keep their negotiated V3 mode through `Connect::Allow`.
 - 5 integration tests in `server/tests/v3_wire.rs` cover handshake/ping/info/bye, stock-client legacy behavior, cross-player V3 snapshots and stale-sequence rejection, zero shared features plus unsupported extension fallback, and password refusal.
 
+### `ui/` (`vimp-ui`)
+
+Headless Rust replacement for the `ui_kit.h` drawing layer and the `ui.h` view models. No GDI+, no Windows calls, no game state: widgets turn plain view structs into a display list that a future overlay backend executes.
+
+- Palette and theme: `Theme` with the 12 brand colours, named `set_colour` overrides, health/ping/name-colour helpers, packed `Color` with alpha quantization matching the C++ `rgba()`.
+- Painter and display list: `Viewport` (`u()` design-unit scaling, 320×200 minimum), `DrawList` with `Rect`, `Quad`, `Triangle` and `Text` ops, `Painter` primitives (`rect`, `slant`, `plate`, 5:2:1 `stripe`, `dot`, `text`, `plain`), text/shadow emission and alignment.
+- Text utilities: `Metrics` trait with deterministic `ApproxMetrics` implementation (so layout runs without font files), `wrap`, `plain_wrap`, UTF-8 `fit_to`, `metres`, `short_join_path`, `upper`.
+- Widgets mirrored from `ui_kit.h`: name tags with health bar, state/distance sub-plate, talking bars and typing dots; top-right player list with key chip, health/status/distance columns, alternating rows, name truncation and `AND N MORE` footer; join/load screen with progress bar, status box and session log; bottom-left connection badge with all link states and wrapped reason panel; connection-lost countdown box; notice queue; chat box with entry bar (`SAY`/`CMD` chip, selection, cursor, scroll), command hints and line kinds (player, `/me`, system, note); FPS badge; segmented meter bar; microphone/speaker/voice corner widgets.
+- `UiState`: settings validation, theme, viewport/timer, roster state, notice queue (max 5, fade, expiry), chat history (200 lines), link state and entry scroll offset.
+- 10 unit tests plus 13 layout integration tests covering primitives/geometry, palette, tag, player list, badge states, notices, lost box, join screen, chat classification/wrapping/entry/hints, FPS/meter/voice widgets and state behavior.
+
 ## Planned, not started
 
 - `vimp-hook` cdylib: game entry point, tick hook, script fibers, plugin loading, ViceHook SDK exports for legacy plugins.
 - Game-facing client layer: game memory layer, entity sync against the game world, scripting host, resources, voice, hook integration.
-- UI crate and renderer: frame display list, widgets, text atlas, overlay backend, NUI bridge.
+- UI backend: font rasterizer/text atlas, overlay draw adapter (replacing the GDI+ texture publisher), NUI bridge, and wiring `UiState` views to the live client runtime.
 - Server v3 gameplay: move remaining gameplay channels (blobs, events, entities, nodes, chat, voice, resources, scripts) onto v3, then fade out the legacy path.
 - CLI/launcher rewrite and packaging.
 - Performance benchmarks: budgets and before/after numbers are not measured yet.
