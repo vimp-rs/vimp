@@ -3,6 +3,7 @@ pub mod chatcmd;
 pub mod config;
 pub mod host;
 pub mod keyheld;
+pub mod lobby;
 pub mod netlost;
 pub mod nui_profile;
 pub mod pending;
@@ -37,6 +38,7 @@ pub use keyheld::{
     down as key_down, motion as key_motion, movement_index, steady as key_steady, Motion as KeyMotion,
     MotionFrame as KeyMotionFrame, Movement as KeyMovement, MOVEMENT_COUNT, MOVEMENT_KEYS,
 };
+pub use lobby::{failure_from_dry_run, Lobby, PressOutcome as LobbyPress, StepOutcome as LobbyStep};
 pub use netlost::{LostBox, Out as NetLostOut, Watch as NetLostWatch, DROPPED_SHOW_MS};
 pub use nui_profile::{
     coalesced as nui_coalesced, json as nui_json, Ring as NuiRing, Result as NuiResult, Sample as NuiSample,
