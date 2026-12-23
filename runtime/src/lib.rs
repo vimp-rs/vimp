@@ -1,8 +1,10 @@
 pub mod chat;
 pub mod chatcmd;
 pub mod config;
+pub mod filecache;
 pub mod host;
 pub mod keyheld;
+pub mod kvp_namespace;
 pub mod lobby;
 pub mod netlost;
 pub mod nui_profile;
@@ -18,6 +20,7 @@ pub mod roster;
 pub mod runtime;
 pub mod screenproj;
 pub mod server_endpoint;
+pub mod serverkeys;
 pub mod serverlist;
 pub mod serverui;
 pub mod syncrates;
@@ -71,6 +74,15 @@ pub use screenproj::{
     State as ScreenState,
 };
 pub use server_endpoint::numeric as endpoint_numeric;
+pub use filecache::{
+    open_file, path_of as cache_path, read as cache_read, seal_file, sha256 as cache_sha256, write as cache_write,
+    Hash as CacheHash, Key as CacheKey,
+};
+pub use kvp_namespace::file as kvp_file;
+pub use serverkeys::{
+    choose as choose_server_key, derive as derive_server_key, hmac as server_key_hmac, listed as server_listed,
+    normalize as normalize_server, Choice as ServerKeyChoice,
+};
 pub use syncrates::{
     due as sync_due, list as sync_rate_list, number as sync_rate_number, read as read_sync_rates, Rates as SyncRates,
     Spec as SyncRateSpec, KINDS as SYNC_RATE_KINDS,
