@@ -2294,6 +2294,7 @@ dependencies = [
 name = "vimp-client"
 version = "0.1.0"
 dependencies = [
+ "mlua",
  "rusty-opus",
  "vimp-net",
  "vimp-proto",
