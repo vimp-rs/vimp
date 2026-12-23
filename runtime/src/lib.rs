@@ -26,6 +26,7 @@ pub mod resource_settings;
 pub mod roster;
 pub mod runtime;
 pub mod screenproj;
+pub mod script_guard;
 pub mod server_endpoint;
 pub mod serverkeys;
 pub mod serverlist;
@@ -106,6 +107,11 @@ pub use serverui::{Off, Part};
 pub use screenproj::{
     in_picture as screen_in_picture, judge as screen_judge, well_inside as screen_well_inside, Health as ScreenHealth,
     State as ScreenState,
+};
+pub use script_guard::{
+    accept_blob, arena_place, is_script_blob, normalized_page_path, number_names_memory,
+    path_inside as script_path_inside, valid_resource_file, valid_resource_name, FileBudget,
+    LOWEST_ADDRESS as SCRIPT_LOWEST_ADDRESS, MAX_NATIVE_STRING, STRING_SLACK,
 };
 pub use server_endpoint::numeric as endpoint_numeric;
 pub use filecache::{

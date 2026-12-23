@@ -1,22 +1,9 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::filecache::{hex, sha256};
 use crate::resources::valid_resource_name;
+use crate::script_guard::path_inside;
 use crate::serverkeys::normalize;
-
-fn path_inside(base: &Path, candidate: &Path) -> bool {
-    if candidate == base {
-        return false;
-    }
-    let Ok(rel) = candidate.strip_prefix(base) else {
-        return false;
-    };
-    if rel.as_os_str().is_empty() {
-        return false;
-    }
-    rel.components()
-        .all(|c| matches!(c, Component::Normal(_)))
-}
 
 pub fn file(base: &Path, endpoint: &str, resource: &str) -> Option<PathBuf> {
     if !valid_resource_name(resource) {
@@ -91,14 +78,5 @@ mod tests {
         assert_eq!(fs::read(&b).unwrap(), b"blue");
         assert_eq!(fs::read(&legacy).unwrap(), b"previous preference");
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn path_inside_rejects_escapes_and_empty_names() {
-        let base = Path::new("C:\\data");
-        assert!(!path_inside(base, base));
-        assert!(path_inside(base, &base.join("file.txt")));
-        assert!(!path_inside(base, Path::new("C:\\data\\..\\other.txt")));
-        assert!(!path_inside(base, Path::new("C:\\other\\file.txt")));
     }
 }
