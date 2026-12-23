@@ -2,13 +2,17 @@ pub mod chat;
 pub mod chatcmd;
 pub mod config;
 pub mod filecache;
+pub mod frame_format;
 pub mod host;
 pub mod keyheld;
 pub mod kvp_namespace;
 pub mod lobby;
 pub mod netlost;
 pub mod nui_device_diag;
+pub mod nui_frame;
 pub mod nui_profile;
+pub mod nui_surface;
+pub mod nui_surface_generation;
 pub mod pending;
 pub mod playback;
 pub mod profiler;
@@ -57,6 +61,20 @@ pub use nui_device_diag::{
     is_device_loss, summarize as summarize_gpu_nodes, Counts as GpuCounts, Latch as GpuLossLatch,
     Loss as GpuLoss, Node as GpuNode, Stage as GpuStage,
 };
+pub use nui_frame::{
+    align_up, copy_rows, cursor_quad, draw_name, found_name, full as full_quad, initial_mode, over,
+    pick_queue, premultiplied_ok, premultiply, target_of, upload_for, wait_done, Candidate as QueueCandidate,
+    Draw as FrameDraw, Fallback as FrameFallback, FallbackIn as FrameFallbackIn, Found as QueueFound, Quad,
+    Target as FrameTarget, Upload as FrameUpload,
+};
+pub use nui_surface::{
+    button_of, clamp_dirty as nui_clamp_dirty, consume_raw as nui_consume_raw, draw_arrow,
+    is_button_down, is_button_up, is_char_msg, is_key_msg, is_mouse_msg, key_bits, push as surface_push,
+    route as surface_route, scale_point, take as surface_take, take_raw as nui_take_raw, Cursor as NuiCursor,
+    CursorMode as NuiCursorMode, Event as SurfaceEvent, Focus as NuiFocus, FrameLoop as NuiFrameLoop,
+    PageCursor as NuiPageCursor, Rect, Route as NuiRoute, StepSource as NuiStepSource, WindowMotion as NuiWindowMotion,
+};
+pub use nui_surface_generation::{current_surface, MissingSurface};
 pub use pushask::{
     about_to_hit, worth_touch as worth_push_touch, Asker as PushAsker, In as PushIn, Params as PushParams,
 };
