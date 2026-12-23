@@ -152,7 +152,8 @@ fn render_frame(app: &App, now: u64) {
         overlay.end_frame();
         (overlay.published().to_vec(), overlay.textures().to_vec())
     };
-    present::render_overlay(app, &items, &textures, now);
+    let local_running = app.scripts.active_len() + app.scripts.pending_len() > 0;
+    present::render_overlay(app, &items, &textures, local_running, now);
 }
 
 #[derive(Clone, Copy)]

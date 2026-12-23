@@ -1,10 +1,4 @@
-#[derive(Debug, Clone, PartialEq)]
-pub struct Row {
-    pub name: String,
-    pub ms: f32,
-    pub peak_ms: f32,
-    pub kb: u32,
-}
+pub use vimp_ui::resmon::{mem_text, ms_text, ResmonRow as Row};
 
 pub fn sort_rows(rows: &mut [Row]) {
     rows.sort_by(|a, b| {
@@ -14,24 +8,6 @@ pub fn sort_rows(rows: &mut [Row]) {
             a.name.cmp(&b.name)
         }
     });
-}
-
-pub fn mem_text(kb: u32) -> String {
-    if kb < 1024 {
-        format!("{kb} KiB")
-    } else {
-        format!("{:.1} MiB", f64::from(kb) / 1024.0)
-    }
-}
-
-pub fn ms_text(ms: f32) -> String {
-    if ms <= 0.0 {
-        "0 ms".to_string()
-    } else if ms < 0.01 {
-        "<0.01 ms".to_string()
-    } else {
-        format!("{ms:.2} ms")
-    }
 }
 
 pub fn read_resmon(b: &[u8], status: &mut u8, rows: &mut Vec<Row>) -> bool {

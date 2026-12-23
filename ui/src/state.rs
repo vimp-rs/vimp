@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::draw::{DrawList, Painter, Viewport};
 use crate::metrics::{ApproxMetrics, Metrics};
 use crate::palette::Theme;
+use crate::resmon::{resmon_panel, ResmonView};
 use crate::widgets::{
     badge, chat_box, fps_badge, join_screen, lost_box, notices, player_list, tag, voice_corner, BadgeView,
     ChatLine, ChatView, JoinScreenView, LostView, Notice, RowView, TagView, VoiceView, CHAT_KEPT, NOTICE_MS,
@@ -236,5 +237,10 @@ impl UiState {
     pub fn draw_voice_corner(&self, list: &mut DrawList, view: &VoiceView) {
         let mut p = self.painter(list);
         voice_corner(&mut p, view);
+    }
+
+    pub fn draw_resmon(&self, list: &mut DrawList, view: &ResmonView) {
+        let mut p = self.painter(list);
+        resmon_panel(&mut p, view);
     }
 }

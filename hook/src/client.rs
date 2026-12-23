@@ -337,6 +337,10 @@ impl ClientShell {
                 }
             }
         }
+        let resmon = self.link.runtime_mut().resmon_mut();
+        if resmon.local_due(now) {
+            resmon.set_local(Vec::new());
+        }
         let actions = self.host.step(now, env);
         let applied = self.apply_actions(actions, now);
         merge_outcome(&mut outcome, applied);
@@ -626,6 +630,24 @@ mod tests {
         assert!(!texts.iter().any(|(k, t)| *k == ConsoleKind::Warning && t.starts_with("no command")), "{texts:?}");
         let notes: Vec<_> = s.ui.chat.iter().map(|l| (l.name.clone(), l.body.clone())).collect();
         assert!(notes.iter().any(|(n, b)| n == "help" && b.starts_with("Yours: /help")), "{notes:?}");
+    }
+
+    #[test]
+    fn resmon_command_toggles_and_local_refresh_honours_the_half_second_gate() {
+        let mut s = shell();
+        let mut env = TestEnv::new();
+        s.console.open();
+        assert!(!s.link.runtime().resmon().on);
+        s.submit_console("resmon", 1000, &mut env);
+        assert!(s.link.runtime().resmon().on);
+        let texts = console_texts(&s);
+        assert!(texts.iter().any(|(k, t)| *k == ConsoleKind::Output && t == "resmon: on (resmon again: off)"), "{texts:?}");
+        s.step(1000, &mut env);
+        assert!(!s.link.runtime_mut().resmon_mut().local_due(1499));
+        assert!(s.link.runtime_mut().resmon_mut().local_due(1500));
+        s.submit_console("resmon 0", 1600, &mut env);
+        assert!(!s.link.runtime().resmon().on);
+        assert!(!s.link.runtime_mut().resmon_mut().local_due(2000));
     }
 
     #[test]

@@ -5,9 +5,9 @@ use vimp_present::{
     Console, ConsoleCommand, ConsoleEvent, ConsoleKey, ConsoleKind, Mods, Presenter, RawHwnd,
     Scene,
 };
-use vimp_client::Part;
+use vimp_client::{resmon, Part};
 use vimp_ui::metrics::Metrics;
-use vimp_ui::{BadgeView, DrawList, Theme, Viewport};
+use vimp_ui::{BadgeView, DrawList, ResmonTable, ResmonView, Theme, Viewport};
 
 use crate::client::ClientShell;
 use crate::input::KeyEdge;
@@ -197,6 +197,7 @@ pub fn compose_client_scene(
     textures: &[PathBuf],
     client: &mut ClientShell,
     fps: i32,
+    local_running: bool,
     now: u64,
 ) -> Scene {
     let mut scene = Scene::new(viewport);
@@ -260,6 +261,28 @@ pub fn compose_client_scene(
     }
     if client.host.settings.fps {
         ui.draw_fps(&mut hud, fps);
+    }
+    let resmon_state = client.link.runtime().resmon();
+    if resmon_state.on {
+        let in_server = client.link.runtime().player_id().is_some();
+        let local_empty = resmon::local_empty(local_running);
+        let server_empty = resmon::server_empty(in_server, resmon_state.srv_status, resmon_state.first_ask_at(), now);
+        let view = ResmonView {
+            local: ResmonTable {
+                title: "THIS GAME",
+                unit: "ms/frame",
+                rows: &resmon_state.mine,
+                empty: local_empty,
+            },
+            server: ResmonTable {
+                title: "SERVER",
+                unit: "ms/s",
+                rows: &resmon_state.srv,
+                empty: server_empty,
+            },
+            console_open: client.console.is_open(),
+        };
+        ui.draw_resmon(&mut hud, &view);
     }
     scene.extend_draw_list(&hud);
     if client.console.is_open() {
@@ -360,13 +383,14 @@ impl PresentHost {
     }
 }
 
-pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], now: u64) {
+pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], local_running: bool, now: u64) {
     let Ok(mut client) = app.client.lock() else {
         return;
     };
     let hud_visible = client.console.is_open()
         || client.chat.typing
         || client.host.settings.fps
+        || client.link.runtime().resmon().on
         || !client.ui.chat.is_empty()
         || !client.ui.notices.is_empty()
         || client.ui.link != 5;
@@ -395,6 +419,7 @@ pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], no
         textures,
         &mut client,
         app.fps.load(Ordering::Relaxed) as i32,
+        local_running,
         now,
     );
     if let Some(text) = client.console.take_copied() {
@@ -412,7 +437,7 @@ pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], no
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vimp_client::{MemoryClipboard, RuntimeConfig};
+    use vimp_client::{MemoryClipboard, Row, RuntimeConfig};
     use vimp_ui::ApproxMetrics;
 
     fn edge(vk: u32, down: bool) -> KeyEdge {
@@ -519,7 +544,7 @@ mod tests {
         client.host.settings.fps = true;
         client.console.open();
         client.console.log("console line");
-        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, 20);
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 20);
         let texts: Vec<&str> = scene
             .items()
             .iter()
@@ -540,8 +565,54 @@ mod tests {
         client.ui.notices.clear();
         client.ui.set_link(5);
         client.host.settings.fps = false;
-        let empty = compose_client_scene(viewport, &[], &[], &mut client, 60, 30);
+        let empty = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 30);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn client_scene_draws_resmon_panel_from_runtime_state() {
+        let viewport = Viewport::new(1920, 1080, 1.0);
+        let mut client = ClientShell::offline(
+            RuntimeConfig::new("Ana"),
+            Box::new(ApproxMetrics),
+            Box::new(MemoryClipboard::default()),
+        );
+        client.ui.set_link(5);
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 20);
+        assert!(scene.is_empty());
+
+        client.link.runtime_mut().resmon_mut().on = true;
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 30);
+        let texts: Vec<&str> = scene
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                vimp_present::Item::Text(run) => Some(run.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for expected in ["RESMON", "THIS GAME", "SERVER", "no resources running", "not in a server"] {
+            assert!(texts.contains(&expected), "missing {expected:?} in {texts:?}");
+        }
+
+        let resmon = client.link.runtime_mut().resmon_mut();
+        resmon.set_local(vec![Row { name: "local-a".into(), ms: 0.4, peak_ms: 0.5, kb: 2048 }]);
+        resmon.srv_status = Some(0);
+        resmon.srv = vec![Row { name: "srv-b".into(), ms: 2.0, peak_ms: 1.0, kb: 1000 }];
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, true, 40);
+        let texts: Vec<&str> = scene
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                vimp_present::Item::Text(run) => Some(run.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for expected in ["local-a", "0.40 ms", "0.50 ms", "2.0 MiB", "srv-b", "2.00 ms", "1000 KiB"] {
+            assert!(texts.contains(&expected), "missing {expected:?} in {texts:?}");
+        }
+        assert!(!texts.contains(&"no resources running"), "{texts:?}");
+        assert!(!texts.contains(&"not in a server"), "{texts:?}");
     }
 
     #[test]
