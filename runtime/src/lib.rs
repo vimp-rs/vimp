@@ -1,6 +1,10 @@
 pub mod chat;
 pub mod chatcmd;
 pub mod config;
+pub mod aim;
+pub mod arm;
+pub mod reloadsync;
+pub mod speclists;
 pub mod filecache;
 pub mod frame_format;
 pub mod host;
@@ -43,6 +47,10 @@ pub mod world;
 pub use chat::{
     line_text, picked_text, ChatContext, ChatController, ChatEvent, ChatKey, ChatMods, Clipboard, MemoryClipboard,
 };
+pub use aim::{
+    Action as AimAction, Input as AimInput, OwnAim, OwnWeapon, State as AimState, WeaponUpdate,
+};
+pub use arm::{Action as ArmAction, Facts as ArmFacts, State as ArmState};
 pub use config::{
     parse_endpoint, resolve_endpoint, ClientOptions, EndpointError, Ini, DEFAULT_PORT, DEFAULT_SERVER,
 };
