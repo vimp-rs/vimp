@@ -18,7 +18,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
-use vimp_present::{Console, TextMetrics};
+use vimp_present::{Console, ConsoleCommand, Mods, TextMetrics};
 use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
@@ -30,7 +30,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    CreateThread, GetCurrentProcessId, GetCurrentThreadId, Sleep,
+    CreateThread, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, Sleep,
+    TerminateProcess,
 };
 
 const IMAGE_PREFIXES: [&str; 3] = ["victory-image-", "darner-image-", "larp-image-"];
@@ -369,6 +370,7 @@ fn tick_guarded(info: TickInfo) {
         input::poll_edges(&mut keys.was_down, &mut pads)
     };
     let ctrl = input::ctrl_down();
+    let shift = input::shift_down();
     let texts: Vec<String> = edges
         .iter()
         .map(|edge| {
@@ -382,8 +384,31 @@ fn tick_guarded(info: TickInfo) {
     let console_tick = {
         let mut console = app.console.lock().unwrap();
         present::feed_logs(&mut console, &app.log_cursor);
-        present::process_console_keys(&mut console, &edges, &texts, ctrl)
+        let tick = present::process_console_keys(
+            &mut console,
+            &edges,
+            &texts,
+            Mods {
+                ctrl,
+                shift,
+                alt: false,
+            },
+        );
+        for command in &tick.commands {
+            if let ConsoleCommand::Say(_) = command {
+                console.warning("not in a server");
+            }
+        }
+        tick
     };
+    if console_tick
+        .commands
+        .iter()
+        .any(|command| matches!(command, ConsoleCommand::Quit))
+    {
+        crate::logf!("console: quit");
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    }
     if console_tick.block {
         app.block.request(VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV);
     }

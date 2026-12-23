@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vimp_present::{Console, ConsoleEvent, ConsoleKey, ConsoleKind, Presenter, RawHwnd, Scene};
+use vimp_present::{
+    Console, ConsoleCommand, ConsoleEvent, ConsoleKey, ConsoleKind, Mods, Presenter, RawHwnd,
+    Scene,
+};
 use vimp_ui::metrics::Metrics;
 use vimp_ui::{Theme, Viewport};
 
@@ -24,17 +27,15 @@ const VK_UP: u32 = 0x26;
 const VK_RIGHT: u32 = 0x27;
 const VK_DOWN: u32 = 0x28;
 const VK_DELETE: u32 = 0x2E;
-const VK_L: u32 = 0x4C;
-
-pub const CONSOLE_HELP: &str = "console commands: clear, help";
 
 #[derive(Debug)]
 pub struct ConsoleTick {
     pub pass: Vec<KeyEdge>,
     pub block: bool,
+    pub commands: Vec<ConsoleCommand>,
 }
 
-pub fn console_key(vk: u32, ctrl: bool) -> Option<ConsoleKey> {
+pub fn console_key(vk: u32) -> Option<ConsoleKey> {
     Some(match vk {
         VK_F8 => ConsoleKey::Toggle,
         VK_ESCAPE => ConsoleKey::Escape,
@@ -50,25 +51,25 @@ pub fn console_key(vk: u32, ctrl: bool) -> Option<ConsoleKey> {
         VK_PRIOR => ConsoleKey::PageUp,
         VK_NEXT => ConsoleKey::PageDown,
         VK_TAB => ConsoleKey::Tab,
-        VK_L if ctrl => ConsoleKey::Clear,
         _ => return None,
     })
 }
 
-pub fn run_command(console: &mut Console, line: &str) {
-    let mut words = line.split_whitespace();
-    let Some(command) = words.next() else {
-        return;
-    };
-    match command.to_ascii_lowercase().as_str() {
-        "clear" => console.clear(),
-        "help" => {
-            console.output(CONSOLE_HELP);
-            if let Some(topic) = words.next() {
-                console.output(&format!("no help for {topic}"));
+fn handle_event(console: &mut Console, event: Option<ConsoleEvent>, commands: &mut Vec<ConsoleCommand>) {
+    match event {
+        Some(ConsoleEvent::Submit(line)) => {
+            if let Some(command) = console.run_line(&line) {
+                commands.push(command);
             }
         }
-        other => console.error(&format!("unknown command: {other} (try help)")),
+        Some(ConsoleEvent::Copy(text)) => {
+            let _ = vimp_present::set_clipboard_text(&text);
+        }
+        Some(ConsoleEvent::Paste) => {
+            let text = vimp_present::clipboard_text();
+            console.paste(&text);
+        }
+        Some(ConsoleEvent::Opened | ConsoleEvent::Closed) | None => {}
     }
 }
 
@@ -76,31 +77,42 @@ pub fn process_console_keys(
     console: &mut Console,
     edges: &[KeyEdge],
     texts: &[String],
-    ctrl: bool,
+    mods: Mods,
 ) -> ConsoleTick {
     let mut pass = Vec::new();
     let mut block = false;
+    let mut commands = Vec::new();
     for (index, edge) in edges.iter().enumerate() {
         if edge.vk == VK_F8 {
             block = true;
             if edge.down {
-                console.handle_key(ConsoleKey::Toggle, ctrl);
+                let event = console.handle_key(ConsoleKey::Toggle, mods);
+                handle_event(console, event, &mut commands);
             }
             continue;
         }
         if console.is_open() {
             block = true;
             if edge.down {
-                if let Some(key) = console_key(edge.vk, ctrl) {
-                    match console.handle_key(key, ctrl) {
-                        Some(ConsoleEvent::Submit(command)) => run_command(console, &command),
-                        Some(ConsoleEvent::Opened | ConsoleEvent::Closed) => {}
-                        None => {}
-                    }
-                } else if !ctrl && !edge.alt {
+                let edge_mods = Mods {
+                    ctrl: mods.ctrl,
+                    shift: mods.shift,
+                    alt: edge.alt,
+                };
+                let key = console_key(edge.vk).or_else(|| {
+                    (mods.ctrl && !edge.alt && (edge.vk as u8).is_ascii_uppercase())
+                        .then_some(ConsoleKey::Char(edge.vk as u8 as char))
+                });
+                if let Some(key) = key {
+                    let event = console.handle_key(key, edge_mods);
+                    handle_event(console, event, &mut commands);
+                } else if !mods.ctrl && !edge.alt {
                     if let Some(text) = texts.get(index) {
                         for ch in text.chars() {
-                            console.handle_key(ConsoleKey::Char(ch), false);
+                            if ch >= '\u{20}' && ch != '\u{7f}' {
+                                let event = console.handle_key(ConsoleKey::Char(ch), edge_mods);
+                                handle_event(console, event, &mut commands);
+                            }
                         }
                     }
                 }
@@ -109,17 +121,18 @@ pub fn process_console_keys(
         }
         pass.push(*edge);
     }
-    if console.is_open() {
-        block = true;
+    ConsoleTick {
+        pass,
+        block,
+        commands,
     }
-    ConsoleTick { pass, block }
 }
 
 pub fn compose_scene(
     viewport: Viewport,
     items: &[OverlayItem],
     textures: &[PathBuf],
-    console: &Console,
+    console: &mut Console,
     theme: &Theme,
     metrics: &dyn Metrics,
     now: u64,
@@ -160,11 +173,15 @@ pub fn compose_scene(
     scene
 }
 
-fn log_kind(level: Level) -> ConsoleKind {
+fn logged_kind(level: Level, text: &str) -> ConsoleKind {
     match level {
-        Level::Info => ConsoleKind::Log,
         Level::Warn => ConsoleKind::Warning,
         Level::Error => ConsoleKind::Error,
+        Level::Info => match vimp_present::level_of(text) {
+            ConsoleKind::Warning => ConsoleKind::Warning,
+            ConsoleKind::Error => ConsoleKind::Error,
+            _ => ConsoleKind::Log,
+        },
     }
 }
 
@@ -175,7 +192,8 @@ pub fn feed_logs(console: &mut Console, cursor: &AtomicU64) {
         return;
     }
     for (level, text) in entries {
-        console.push_line(log_kind(level), &text);
+        let kind = logged_kind(level, &text);
+        console.push_line(kind, &text);
     }
     cursor.store(next, Ordering::Relaxed);
 }
@@ -245,7 +263,11 @@ impl PresentHost {
 }
 
 pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], now: u64) {
-    let console_open = app.console.lock().map(|console| console.is_open()).unwrap_or(false);
+    let console_open = app
+        .console
+        .lock()
+        .map(|console| console.is_open())
+        .unwrap_or(false);
     let Ok(mut host) = app.present.lock() else {
         return;
     };
@@ -263,10 +285,25 @@ pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], no
     };
     let viewport = Viewport::new(width, height, 1.0);
     let scene = {
-        let Ok(console) = app.console.lock() else {
+        let Ok(mut console) = app.console.lock() else {
             return;
         };
-        compose_scene(viewport, items, textures, &console, &Theme::default(), &app.metrics, now)
+        let theme = Theme::default();
+        let scene = compose_scene(
+            viewport,
+            items,
+            textures,
+            &mut console,
+            &theme,
+            &app.metrics,
+            now,
+        );
+        if let Some(text) = console.take_copied() {
+            if !vimp_present::set_clipboard_text(&text) {
+                console.flash("NOT COPIED", now);
+            }
+        }
+        scene
     };
     host.render(game, &scene);
 }
@@ -282,6 +319,14 @@ mod tests {
             scan: 0,
             alt: false,
             down,
+        }
+    }
+
+    fn ctrl_mods() -> Mods {
+        Mods {
+            ctrl: true,
+            shift: false,
+            alt: false,
         }
     }
 
@@ -307,12 +352,13 @@ mod tests {
         ];
         let textures = vec![PathBuf::from("a.png")];
         let mut console = Console::new();
+        let theme = Theme::default();
         let closed = compose_scene(
             viewport,
             &items,
             &textures,
-            &console,
-            &Theme::default(),
+            &mut console,
+            &theme,
             &ApproxMetrics,
             0,
         );
@@ -330,28 +376,29 @@ mod tests {
             viewport,
             &items,
             &textures,
-            &console,
-            &Theme::default(),
+            &mut console,
+            &theme,
             &ApproxMetrics,
             0,
         );
         assert!(open.len() > closed.len());
+        let mut quiet = Console::new();
         let overlay_only = compose_scene(
             viewport,
             &items,
             &[],
-            &Console::new(),
-            &Theme::default(),
+            &mut quiet,
+            &theme,
             &ApproxMetrics,
             0,
         );
         assert_eq!(&open.items()[..overlay_only.len()], overlay_only.items());
-        assert!(open.items()[overlay_only.len()..].iter().any(
-            |item| matches!(item, vimp_present::Item::Text(run) if run.text == "CONSOLE")
-        ));
-        assert!(open.items()[overlay_only.len()..].iter().any(
-            |item| matches!(item, vimp_present::Item::Text(run) if run.text == "first line")
-        ));
+        assert!(open.items()[overlay_only.len()..]
+            .iter()
+            .any(|item| matches!(item, vimp_present::Item::Text(run) if run.text == "CONSOLE")));
+        assert!(open.items()[overlay_only.len()..]
+            .iter()
+            .any(|item| matches!(item, vimp_present::Item::Text(run) if run.text == "first line")));
     }
 
     #[test]
@@ -359,24 +406,25 @@ mod tests {
         let mut console = Console::new();
         let edges = [edge(0x41, true), edge(0x41, false)];
         let texts = ["a".to_string(), String::new()];
-        let tick = process_console_keys(&mut console, &edges, &texts, false);
+        let tick = process_console_keys(&mut console, &edges, &texts, Mods::default());
         assert!(!tick.block);
         assert_eq!(tick.pass.len(), 2);
+        assert!(tick.commands.is_empty());
         assert!(!console.is_open());
 
         let f8 = [edge(VK_F8, true)];
-        let tick = process_console_keys(&mut console, &f8, &[String::new()], false);
+        let tick = process_console_keys(&mut console, &f8, &[String::new()], Mods::default());
         assert!(tick.block);
         assert!(tick.pass.is_empty());
         assert!(console.is_open());
 
         let f8_up = [edge(VK_F8, false)];
-        let tick = process_console_keys(&mut console, &f8_up, &[String::new()], false);
+        let tick = process_console_keys(&mut console, &f8_up, &[String::new()], Mods::default());
         assert!(tick.block);
         assert!(tick.pass.is_empty());
         assert!(console.is_open());
 
-        let tick = process_console_keys(&mut console, &f8, &[String::new()], false);
+        let tick = process_console_keys(&mut console, &f8, &[String::new()], Mods::default());
         assert!(tick.block);
         assert!(!console.is_open());
     }
@@ -387,15 +435,24 @@ mod tests {
         console.open();
         let edges = [edge(0x48, true), edge(0x49, true), edge(VK_RETURN, true)];
         let texts = ["h".to_string(), "i".to_string(), "\r".into()];
-        let tick = process_console_keys(&mut console, &edges, &texts, false);
+        let tick = process_console_keys(&mut console, &edges, &texts, Mods::default());
         assert!(tick.block);
         assert!(tick.pass.is_empty());
+        assert!(tick.commands.is_empty());
         assert!(console.is_open());
         assert_eq!(console.input(), "");
-        let lines: Vec<&str> = console.lines().iter().map(|line| line.text.as_str()).collect();
+        let lines: Vec<&str> = console.lines().map(|line| line.text.as_str()).collect();
         assert!(lines.contains(&"hi"));
-        assert!(lines.iter().any(|line| line.contains("unknown command: hi")), "{lines:?}");
-        let tick = process_console_keys(&mut console, &[edge(VK_ESCAPE, true)], &[String::new()], false);
+        assert!(
+            lines.contains(&"no command hi here: help lists them"),
+            "{lines:?}"
+        );
+        let tick = process_console_keys(
+            &mut console,
+            &[edge(VK_ESCAPE, true)],
+            &[String::new()],
+            Mods::default(),
+        );
         assert!(tick.block);
         assert!(tick.pass.is_empty());
         assert!(!console.is_open());
@@ -408,10 +465,20 @@ mod tests {
         for i in 0..40 {
             console.log(&format!("log {i}"));
         }
-        let tick = process_console_keys(&mut console, &[edge(VK_PRIOR, true)], &[String::new()], false);
+        let tick = process_console_keys(
+            &mut console,
+            &[edge(VK_PRIOR, true)],
+            &[String::new()],
+            Mods::default(),
+        );
         assert!(tick.block);
-        assert_eq!(console.scroll(), 8);
-        process_console_keys(&mut console, &[edge(VK_NEXT, true)], &[String::new()], false);
+        assert_eq!(console.scroll(), 10);
+        process_console_keys(
+            &mut console,
+            &[edge(VK_NEXT, true)],
+            &[String::new()],
+            Mods::default(),
+        );
         assert_eq!(console.scroll(), 0);
 
         let keys = [
@@ -421,20 +488,35 @@ mod tests {
             edge(VK_DELETE, true),
         ];
         let texts = ["a".to_string(), String::new(), String::new(), String::new()];
-        process_console_keys(&mut console, &keys, &texts, false);
+        process_console_keys(&mut console, &keys, &texts, Mods::default());
         assert_eq!(console.input(), "");
 
-        process_console_keys(&mut console, &[edge(0x41, true)], &["a".to_string()], false);
-        process_console_keys(&mut console, &[edge(VK_RETURN, true)], &[String::new()], false);
-        process_console_keys(&mut console, &[edge(VK_UP, true)], &[String::new()], false);
+        process_console_keys(
+            &mut console,
+            &[edge(0x41, true)],
+            &["a".to_string()],
+            Mods::default(),
+        );
+        process_console_keys(
+            &mut console,
+            &[edge(VK_RETURN, true)],
+            &[String::new()],
+            Mods::default(),
+        );
+        process_console_keys(
+            &mut console,
+            &[edge(VK_UP, true)],
+            &[String::new()],
+            Mods::default(),
+        );
         assert_eq!(console.input(), "a");
 
-        let ctrl_edges = [edge(VK_L, true), edge(0x41, true), edge(VK_ESCAPE, true)];
+        let ctrl_edges = [edge(0x4C, true), edge(0x41, true), edge(VK_ESCAPE, true)];
         let ctrl_texts = ["\u{c}".to_string(), "\u{1}".to_string(), String::new()];
-        let tick = process_console_keys(&mut console, &ctrl_edges, &ctrl_texts, true);
+        let tick = process_console_keys(&mut console, &ctrl_edges, &ctrl_texts, ctrl_mods());
         assert!(tick.block);
         assert!(!console.is_open());
-        assert!(console.lines().is_empty());
+        assert!(console.lines().next().is_none());
     }
 
     #[test]
@@ -450,13 +532,25 @@ mod tests {
             edge(0x2D, true),
             edge(VK_TAB, true),
         ];
-        let texts = [String::new(), String::new(), String::new(), String::new(), "\t".into(), "\t".into()];
-        let tick = process_console_keys(&mut console, &edges, &texts, false);
+        let texts = [
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            "\t".into(),
+            "\t".into(),
+        ];
+        let tick = process_console_keys(&mut console, &edges, &texts, Mods::default());
         assert!(tick.block);
         assert!(tick.pass.is_empty());
         assert_eq!(console.input(), "a");
         assert_eq!(console.cursor(), 0);
-        let tick = process_console_keys(&mut console, &[edge(0x41, true)], &["A".to_string()], false);
+        let tick = process_console_keys(
+            &mut console,
+            &[edge(0x41, true)],
+            &["A".to_string()],
+            Mods::default(),
+        );
         assert!(tick.block);
         assert!(tick.pass.is_empty());
         assert_eq!(console.input(), "Aa");
@@ -469,29 +563,47 @@ mod tests {
         console.open();
         let mut alt_edge = edge(0x41, true);
         alt_edge.alt = true;
-        process_console_keys(&mut console, &[alt_edge], &["a".to_string()], false);
-        process_console_keys(&mut console, &[edge(0x41, true)], &["\u{1}".to_string()], true);
+        process_console_keys(&mut console, &[alt_edge], &["a".to_string()], Mods::default());
+        process_console_keys(
+            &mut console,
+            &[edge(0x41, true)],
+            &["\u{1}".to_string()],
+            ctrl_mods(),
+        );
         assert_eq!(console.input(), "");
     }
 
     #[test]
-    fn commands_help_clear_and_unknown() {
+    fn commands_help_clear_filter_say_and_unknown() {
         let mut console = Console::new();
         console.open();
         console.log("existing");
-        run_command(&mut console, "   ");
-        assert_eq!(console.lines().len(), 1);
-        run_command(&mut console, "help");
-        assert_eq!(console.lines().back().unwrap().text, CONSOLE_HELP);
-        assert_eq!(console.lines().back().unwrap().kind, ConsoleKind::Output);
-        run_command(&mut console, "HELP plugin");
-        assert_eq!(console.lines().back().unwrap().text, "no help for plugin");
-        run_command(&mut console, "warp 9");
-        let last = console.lines().back().unwrap();
-        assert_eq!(last.kind, ConsoleKind::Error);
-        assert!(last.text.starts_with("unknown command: warp"));
-        run_command(&mut console, "clear");
-        assert!(console.lines().is_empty());
+        assert_eq!(console.run_line("   "), None);
+        assert_eq!(console.line_count(), 1);
+        console.run_line("help");
+        let lines: Vec<vimp_present::ConsoleLine> = console.lines().cloned().collect();
+        assert_eq!(
+            lines[1].text,
+            "Console: help clear filter cmdlist say quit"
+        );
+        assert_eq!(lines[1].kind, ConsoleKind::Output);
+        console.run_line("HELP plugin");
+        let last = console.lines().next_back().unwrap();
+        assert_eq!(last.text, "no command plugin here: help lists them");
+        assert_eq!(last.kind, ConsoleKind::Warning);
+        console.run_line("warp 9");
+        let last = console.lines().next_back().unwrap();
+        assert_eq!(last.text, "no command warp here: help lists them");
+        console.run_line("say hello world");
+        assert_eq!(
+            console.run_line("say hi"),
+            Some(ConsoleCommand::Say("hi".into()))
+        );
+        console.run_line("say");
+        assert_eq!(console.lines().next_back().unwrap().text, "say <text>");
+        assert_eq!(console.run_line("/quit"), Some(ConsoleCommand::Quit));
+        console.run_line("clear");
+        assert!(console.lines().next().is_none());
     }
 
     #[test]
@@ -500,22 +612,26 @@ mod tests {
         let cursor = AtomicU64::new(crate::log::since(0).1);
         crate::log::write(Level::Warn, format_args!("warn {}", 7));
         crate::log::write(Level::Error, format_args!("bad {}", 9));
+        crate::log::write(Level::Info, format_args!("script error: boom {}", 3));
+        crate::log::write(Level::Info, format_args!("phone: cannot keep the key"));
+        crate::log::write(Level::Info, format_args!("plain info {}", 5));
         feed_logs(&mut console, &cursor);
-        let lines: Vec<&str> = console.lines().iter().map(|line| line.text.as_str()).collect();
-        let warn = console
-            .lines()
-            .iter()
-            .find(|line| line.text.ends_with("] warn 7"))
-            .expect("warn line");
-        assert_eq!(warn.kind, ConsoleKind::Warning);
-        let error = console
-            .lines()
-            .iter()
-            .find(|line| line.text.ends_with("] bad 9"))
-            .expect("error line");
-        assert_eq!(error.kind, ConsoleKind::Error);
+        let lines: Vec<&vimp_present::ConsoleLine> = console.lines().collect();
+        let find = |needle: &str| {
+            lines
+                .iter()
+                .find(|line| line.text.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        assert_eq!(find("warn 7").kind, ConsoleKind::Warning);
+        assert_eq!(find("bad 9").kind, ConsoleKind::Error);
+        assert_eq!(find("script error: boom 3").kind, ConsoleKind::Error);
+        assert_eq!(find("cannot keep the key").kind, ConsoleKind::Warning);
+        assert_eq!(find("plain info 5").kind, ConsoleKind::Log);
+        assert!(find("plain info 5").stamp.is_some());
+        assert_eq!(find("plain info 5").text, "plain info 5");
         let count = lines.len();
         feed_logs(&mut console, &cursor);
-        assert_eq!(console.lines().len(), count);
+        assert_eq!(console.line_count(), count);
     }
 }

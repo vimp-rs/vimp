@@ -397,7 +397,11 @@ mod windows {
     }
 
     pub fn ctrl_down() -> bool {
-        raw_key_state(VK_CONTROL) < 0
+        raw_key_state(VK_CONTROL) < 0 || raw_key_state(0xA2) < 0 || raw_key_state(0xA3) < 0
+    }
+
+    pub fn shift_down() -> bool {
+        raw_key_state(0x10) < 0 || raw_key_state(0xA0) < 0 || raw_key_state(0xA1) < 0
     }
 
     fn keyboard_state() -> [u8; 256] {
@@ -484,7 +488,8 @@ mod windows {
 
 #[cfg(windows)]
 pub use windows::{
-    ctrl_down, end_frame, key_text, poll_edges, poll_pads, raw_key_state, start, KeyEdge,
+    ctrl_down, end_frame, key_text, poll_edges, poll_pads, raw_key_state, shift_down, start,
+    KeyEdge,
 };
 
 #[cfg(test)]
