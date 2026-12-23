@@ -6,6 +6,7 @@ use vimp_ui::{Cam, Projection};
 
 use crate::api::{Entity, PLAYER_PED_ID};
 use crate::natives::{Invoker, NATIVE_RET_CELLS};
+use crate::pause::Keeper;
 
 const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
 const GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
@@ -91,6 +92,7 @@ pub struct GameEnv<'a> {
     server: String,
     fps: i32,
     invoker: &'a Mutex<Invoker>,
+    pause: Option<&'a Mutex<Keeper>>,
     cache: RefCell<TickCache>,
 }
 
@@ -100,8 +102,18 @@ impl<'a> GameEnv<'a> {
             server,
             fps,
             invoker,
+            pause: None,
             cache: RefCell::new(TickCache::default()),
         }
+    }
+
+    pub fn with_pause(mut self, pause: &'a Mutex<Keeper>) -> Self {
+        self.pause = Some(pause);
+        self
+    }
+
+    pub fn ped_valid(&self) -> bool {
+        self.ped().is_some()
     }
 
     fn call(&self, id: u64, args: &[u64]) -> Option<[u64; NATIVE_RET_CELLS]> {
@@ -261,9 +273,15 @@ impl HostEnv for GameEnv<'_> {
         if let Some(value) = self.cache.borrow().menu {
             return value;
         }
-        let value = self
-            .call(IS_SYSTEM_PAUSED, &[])
-            .is_some_and(|ret| decode_bool(&ret));
+        let paused = self
+            .pause
+            .and_then(|pause| pause.lock().ok().and_then(|keeper| keeper.menu_state()));
+        let value = match paused {
+            Some(value) => value,
+            None => self
+                .call(IS_SYSTEM_PAUSED, &[])
+                .is_some_and(|ret| decode_bool(&ret)),
+        };
         self.cache.borrow_mut().menu = Some(value);
         value
     }
@@ -637,6 +655,30 @@ mod tests {
 
         let empty = Mutex::new(Invoker::new(None));
         assert!(!GameEnv::new("Vice".to_string(), 60, &empty).world_ready());
+    }
+
+    #[test]
+    fn pause_keeper_menu_state_overrides_system_paused_native_per_tick() {
+        unsafe extern "system" fn h_paused_two(ctx: *mut NativeContext) {
+            *(*ctx).ret = 1;
+        }
+        let invoker = Mutex::new(Invoker::new(None));
+        invoker
+            .lock()
+            .unwrap()
+            .register(IS_SYSTEM_PAUSED, h_paused_two);
+        let pause = Mutex::new(Keeper::default());
+        pause.lock().unwrap().force_block_for_test(true, false);
+        let env = GameEnv::new("Vice".to_string(), 60, &invoker).with_pause(&pause);
+        assert!(!env.menu_open());
+
+        pause.lock().unwrap().force_block_for_test(true, true);
+        let env = GameEnv::new("Vice".to_string(), 60, &invoker).with_pause(&pause);
+        assert!(env.menu_open());
+
+        pause.lock().unwrap().force_block_for_test(false, true);
+        let env = GameEnv::new("Vice".to_string(), 60, &invoker).with_pause(&pause);
+        assert!(env.menu_open());
     }
 
     #[cfg(windows)]

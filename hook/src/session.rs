@@ -20,7 +20,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
-use vimp_client::{ChatKey, ChatMods, ClientOptions, RuntimeConfig};
+use vimp_client::{ChatKey, ChatMods, ClientOptions, HostEnv, RuntimeConfig};
 use vimp_present::{Mods, TextMetrics};
 use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -78,6 +78,7 @@ impl Default for TickGate {
 
 pub struct App {
     pub invoker: Mutex<Invoker>,
+    pub pause: Mutex<crate::pause::Keeper>,
     pub scripts: ScriptRegistry,
     pub overlay: Mutex<OverlayState>,
     pub block: BlockState,
@@ -116,6 +117,7 @@ pub fn app() -> &'static App {
         );
         App {
             invoker: Mutex::new(Invoker::new(None)),
+            pause: Mutex::new(crate::pause::Keeper::default()),
             scripts: ScriptRegistry::new(),
             overlay: Mutex::new(OverlayState::new()),
             block: BlockState::new(),
@@ -422,7 +424,34 @@ fn tick_guarded(info: TickInfo) {
             client.server.clone(),
             app.fps.load(Ordering::Relaxed) as i32,
             &app.invoker,
-        );
+        )
+        .with_pause(&app.pause);
+        {
+            let my_id = client
+                .link
+                .runtime()
+                .player_id()
+                .map(i32::from)
+                .unwrap_or(-1);
+            let pause_cfg = &client.link.runtime().config;
+            let ped_valid = env.ped_valid();
+            let loadscreen = env.loadscreen();
+            let game_base = app.game_base.load(Ordering::Acquire);
+            let game_build = app.game_build.load(Ordering::Acquire);
+            let mut keeper = app.pause.lock().unwrap();
+            let mut log = |line: &str| crate::logf!("{line}");
+            keeper.step(
+                &app.invoker,
+                pause_cfg,
+                my_id,
+                ped_valid,
+                loadscreen,
+                game_base,
+                game_build,
+                now,
+                &mut log,
+            );
+        }
         let outcome = client.step(now, &mut env);
         quit |= outcome.quit;
         for edge in &edges {

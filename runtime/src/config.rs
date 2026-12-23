@@ -231,6 +231,9 @@ pub struct ClientOptions {
     pub conn_lost_countdown_ms: u64,
     pub tag_height: f32,
     pub pause_hide_hud: bool,
+    pub pause_keep_running: bool,
+    pub pause_world_runs: bool,
+    pub pause_block: bool,
     pub players_key: String,
 }
 
@@ -244,6 +247,9 @@ impl Default for ClientOptions {
             conn_lost_countdown_ms: 15000,
             tag_height: 1.0,
             pause_hide_hud: true,
+            pause_keep_running: true,
+            pause_world_runs: true,
+            pause_block: true,
             players_key: "F3".to_string(),
         }
     }
@@ -273,6 +279,9 @@ impl ClientOptions {
             .filter(|value| value.is_finite() && *value > 0.0)
             .unwrap_or(1.0);
         let pause_hide_hud = option_value(ini, "pause_hide_hud").map(|raw| raw != "0").unwrap_or(true);
+        let pause_keep_running = option_value(ini, "pause_keep_running").map(|raw| raw != "0").unwrap_or(true);
+        let pause_world_runs = option_value(ini, "pause_world_runs").map(|raw| raw != "0").unwrap_or(true);
+        let pause_block = option_value(ini, "pause_block").map(|raw| raw != "0").unwrap_or(true);
         let players_key = option_value(ini, "players_key").unwrap_or_else(|| "F3".to_string());
         ClientOptions {
             server,
@@ -282,6 +291,9 @@ impl ClientOptions {
             conn_lost_countdown_ms,
             tag_height,
             pause_hide_hud,
+            pause_keep_running,
+            pause_world_runs,
+            pause_block,
             players_key,
         }
     }
@@ -302,6 +314,9 @@ impl ClientOptions {
         config.conn_lost_countdown_ms = self.conn_lost_countdown_ms;
         config.tag_height = self.tag_height;
         config.pause_hide_hud = self.pause_hide_hud;
+        config.pause_keep_running = self.pause_keep_running;
+        config.pause_world_runs = self.pause_world_runs;
+        config.pause_block = self.pause_block;
         config.list_key_vk = self.list_key_vk();
         config
     }
@@ -420,5 +435,34 @@ mod tests {
         assert!(defaults.pause_hide_hud);
         assert_eq!(defaults.list_key_vk(), 0x72);
         assert_eq!(vimp_ui::key_ini_name(defaults.runtime_config().list_key_vk), "F3");
+    }
+
+    #[test]
+    fn pause_options_default_on_and_map_to_runtime_config() {
+        let defaults = ClientOptions::from_ini(None);
+        assert!(defaults.pause_keep_running);
+        assert!(defaults.pause_world_runs);
+        assert!(defaults.pause_block);
+        let config = defaults.runtime_config();
+        assert!(config.pause_keep_running);
+        assert!(config.pause_world_runs);
+        assert!(config.pause_block);
+
+        let ini = Ini::parse(
+            "[vimp]\npause_keep_running=0\npause_world_runs=0\npause_block=0\n",
+        );
+        let opts = ClientOptions::from_ini(Some(&ini));
+        assert!(!opts.pause_keep_running);
+        assert!(!opts.pause_world_runs);
+        assert!(!opts.pause_block);
+        let config = opts.runtime_config();
+        assert!(!config.pause_keep_running);
+        assert!(!config.pause_world_runs);
+        assert!(!config.pause_block);
+
+        let defaults = RuntimeConfig::new("Ana");
+        assert!(defaults.pause_keep_running);
+        assert!(defaults.pause_world_runs);
+        assert!(defaults.pause_block);
     }
 }

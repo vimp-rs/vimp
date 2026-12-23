@@ -64,6 +64,9 @@ pub struct RuntimeConfig {
     pub conn_lost_countdown_ms: u64,
     pub tag_height: f32,
     pub pause_hide_hud: bool,
+    pub pause_keep_running: bool,
+    pub pause_world_runs: bool,
+    pub pause_block: bool,
     pub list_key_vk: i32,
 }
 
@@ -78,6 +81,9 @@ impl RuntimeConfig {
             conn_lost_countdown_ms: 15000,
             tag_height: 1.0,
             pause_hide_hud: true,
+            pause_keep_running: true,
+            pause_world_runs: true,
+            pause_block: true,
             list_key_vk: 0x72,
         }
     }

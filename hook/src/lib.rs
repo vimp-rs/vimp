@@ -10,6 +10,7 @@ pub mod natives;
 pub mod overlay;
 pub mod pattern;
 pub mod pe;
+pub mod pause;
 pub mod plugin;
 pub mod providers;
 #[cfg(windows)]
