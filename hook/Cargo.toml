@@ -9,6 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 iced-x86 = "1.22"
+vimp-client = { path = "../runtime" }
 vimp-present = { path = "../present" }
 vimp-ui = { path = "../ui" }
 

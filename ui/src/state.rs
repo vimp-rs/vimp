@@ -55,7 +55,7 @@ pub struct UiState {
     pub chat: VecDeque<ChatLine>,
     pub bottom_lift: f32,
     pub entry_from: usize,
-    metrics: Box<dyn Metrics>,
+    metrics: Box<dyn Metrics + Send + Sync>,
 }
 
 impl Default for UiState {
@@ -85,7 +85,7 @@ impl UiState {
         Self::default()
     }
 
-    pub fn with_metrics(metrics: Box<dyn Metrics>) -> Self {
+    pub fn with_metrics(metrics: Box<dyn Metrics + Send + Sync>) -> Self {
         UiState { metrics, ..Default::default() }
     }
 

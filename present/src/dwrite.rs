@@ -254,6 +254,7 @@ fn font_code(font: Font) -> u8 {
     }
 }
 
+#[derive(Clone)]
 pub struct TextMetrics {
     engine: Option<Arc<Mutex<TextEngine>>>,
 }

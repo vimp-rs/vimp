@@ -2,6 +2,7 @@ use crate::api::{
     KeyboardHandler, ScriptMain, VhPad, GET_FRAME_COUNT, GET_ID_OF_THIS_THREAD, HOOK_VERSION,
     KNOWN_BUILD, NATIVE_RET_CELLS, PLAYER_PED_ID, VH_BLOCK_KEYBOARD, VH_BLOCK_PAD_NAV,
 };
+use crate::client::{chat_vk, ClientShell, SystemClipboard};
 use crate::detour::RawDetour;
 use crate::fiber::{self, ScriptRegistry};
 use crate::input::{self, BlockState, PadPoller};
@@ -18,8 +19,9 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
-use vimp_present::{Console, ConsoleCommand, Mods, TextMetrics};
-use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
+use vimp_client::{ChatKey, ChatMods, ClientOptions, HostEnv, PlayerState, RuntimeConfig};
+use vimp_present::{Mods, TextMetrics};
+use windows_sys::Win32::Foundation::{CloseHandle, HMODULE, SYSTEMTIME};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
     TH32CS_SNAPMODULE32,
@@ -28,13 +30,15 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows_sys::Win32::System::Threading::{
     CreateThread, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, Sleep,
     TerminateProcess,
 };
 
 const IMAGE_PREFIXES: [&str; 3] = ["victory-image-", "darner-image-", "larp-image-"];
+const VK_F8: u32 = 0x77;
+const VK_RETURN: u32 = 0x0D;
 const GAME_PDB: &[u8] = b"game_scarlett_master.pdb";
 const MIN_GAME_IMAGE: usize = 64 << 20;
 const DEBUG_DIRECTORY_INDEX: usize = 6;
@@ -90,38 +94,52 @@ pub struct App {
     pub game_size: AtomicUsize,
     pub game_build: AtomicU32,
     pub tick: Mutex<TickGate>,
-    pub console: Mutex<Console>,
+    pub client: Mutex<ClientShell>,
     pub metrics: TextMetrics,
     pub log_cursor: AtomicU64,
+    pub fps: AtomicU32,
+    fps_since: AtomicU64,
+    fps_frames: AtomicU32,
     pub present: Mutex<PresentHost>,
 }
 
 static APP: OnceLock<App> = OnceLock::new();
 
 pub fn app() -> &'static App {
-    APP.get_or_init(|| App {
-        invoker: Mutex::new(Invoker::new(None)),
-        scripts: ScriptRegistry::new(),
-        overlay: Mutex::new(OverlayState::new()),
-        block: BlockState::new(),
-        keyboard: Mutex::new(Vec::new()),
-        key_state: Mutex::new(KeyState::default()),
-        pads: Mutex::new(PadPoller::new()),
-        reload: AtomicBool::new(false),
-        ticking: AtomicBool::new(false),
-        tick_thread: AtomicU32::new(0),
-        hook_dir: RwLock::new(PathBuf::new()),
-        shadow_root: RwLock::new(None),
-        plugins: Mutex::new(Vec::new()),
-        generation: AtomicU32::new(0),
-        game_base: AtomicUsize::new(0),
-        game_size: AtomicUsize::new(0),
-        game_build: AtomicU32::new(0),
-        tick: Mutex::new(TickGate::default()),
-        console: Mutex::new(Console::new()),
-        metrics: TextMetrics::new(),
-        log_cursor: AtomicU64::new(0),
-        present: Mutex::new(PresentHost::new()),
+    APP.get_or_init(|| {
+        let metrics = TextMetrics::new();
+        let shell = ClientShell::offline(
+            RuntimeConfig::new("Player"),
+            Box::new(metrics.clone()),
+            Box::new(SystemClipboard),
+        );
+        App {
+            invoker: Mutex::new(Invoker::new(None)),
+            scripts: ScriptRegistry::new(),
+            overlay: Mutex::new(OverlayState::new()),
+            block: BlockState::new(),
+            keyboard: Mutex::new(Vec::new()),
+            key_state: Mutex::new(KeyState::default()),
+            pads: Mutex::new(PadPoller::new()),
+            reload: AtomicBool::new(false),
+            ticking: AtomicBool::new(false),
+            tick_thread: AtomicU32::new(0),
+            hook_dir: RwLock::new(PathBuf::new()),
+            shadow_root: RwLock::new(None),
+            plugins: Mutex::new(Vec::new()),
+            generation: AtomicU32::new(0),
+            game_base: AtomicUsize::new(0),
+            game_size: AtomicUsize::new(0),
+            game_build: AtomicU32::new(0),
+            tick: Mutex::new(TickGate::default()),
+            client: Mutex::new(shell),
+            metrics,
+            log_cursor: AtomicU64::new(0),
+            fps: AtomicU32::new(0),
+            fps_since: AtomicU64::new(0),
+            fps_frames: AtomicU32::new(0),
+            present: Mutex::new(PresentHost::new()),
+        }
     })
 }
 
@@ -360,6 +378,18 @@ fn tick_guarded(info: TickInfo) {
             }
         }
     }
+    {
+        let frames = app.fps_frames.fetch_add(1, Ordering::Relaxed) + 1;
+        let since = app.fps_since.load(Ordering::Relaxed);
+        if since == 0 {
+            app.fps_since.store(now, Ordering::Relaxed);
+        } else if now.saturating_sub(since) >= 1000 {
+            let fps = ((u64::from(frames) * 1000) / now.saturating_sub(since)) as u32;
+            app.fps.store(fps, Ordering::Relaxed);
+            app.fps_frames.store(0, Ordering::Relaxed);
+            app.fps_since.store(now, Ordering::Relaxed);
+        }
+    }
     let tid = unsafe { GetCurrentThreadId() };
     app.tick_thread.store(tid, Ordering::Release);
     app.invoker.lock().unwrap().set_owner_thread(Some(tid));
@@ -381,11 +411,17 @@ fn tick_guarded(info: TickInfo) {
             }
         })
         .collect();
-    let console_tick = {
-        let mut console = app.console.lock().unwrap();
-        present::feed_logs(&mut console, &app.log_cursor);
-        let tick = present::process_console_keys(
-            &mut console,
+    let mut quit = false;
+    let mut blocked = false;
+    let pass_edges;
+    {
+        let mut client = app.client.lock().unwrap();
+        let mut env = GameEnv::new(client.server.clone(), app.fps.load(Ordering::Relaxed) as i32);
+        let outcome = client.step(now, &mut env);
+        quit |= outcome.quit;
+        present::feed_logs(&mut client.console, &app.log_cursor);
+        let (console_tick, submits) = present::process_console_keys_host(
+            &mut client.console,
             &edges,
             &texts,
             Mods {
@@ -394,27 +430,78 @@ fn tick_guarded(info: TickInfo) {
                 alt: false,
             },
         );
-        for command in &tick.commands {
-            if let ConsoleCommand::Say(_) = command {
-                console.warning("not in a server");
+        blocked |= console_tick.block;
+        pass_edges = console_tick.pass;
+        for line in submits {
+            let outcome = client.submit_console(&line, now, &mut env);
+            quit |= outcome.quit;
+        }
+        if client.console.is_open() && client.chat.typing {
+            client.chat.cancel();
+        }
+        if !client.console.is_open() {
+            let mut chat_block = client.chat.typing;
+            for (index, edge) in edges.iter().enumerate() {
+                if edge.vk == VK_F8 {
+                    continue;
+                }
+                if !client.chat.typing {
+                    if edge.down
+                        && edge.vk == VK_RETURN
+                        && !ctrl
+                        && !edge.alt
+                        && client.open_chat(now)
+                    {
+                        chat_block = true;
+                    }
+                    continue;
+                }
+                chat_block = true;
+                if !edge.down {
+                    continue;
+                }
+                let cmods = ChatMods {
+                    ctrl,
+                    shift,
+                    alt: edge.alt,
+                };
+                let key = chat_vk(edge.vk).or_else(|| {
+                    (ctrl && !edge.alt && (edge.vk as u8).is_ascii_uppercase())
+                        .then_some(ChatKey::Char((edge.vk as u8 as char).to_ascii_uppercase()))
+                });
+                if let Some(key) = key {
+                    let outcome = client.chat_key(key, cmods, now, &mut env);
+                    quit |= outcome.quit;
+                } else if !ctrl && !edge.alt {
+                    if let Some(text) = texts.get(index) {
+                        for ch in text.chars() {
+                            if ch >= '\u{20}' && ch != '\u{7f}' {
+                                let outcome = client.chat_key(ChatKey::Char(ch), cmods, now, &mut env);
+                                quit |= outcome.quit;
+                            }
+                        }
+                    }
+                }
+            }
+            if chat_block {
+                blocked = true;
             }
         }
-        tick
-    };
-    if console_tick
-        .commands
-        .iter()
-        .any(|command| matches!(command, ConsoleCommand::Quit))
-    {
-        crate::logf!("console: quit");
+        let logs = client.take_logs();
+        for line in logs {
+            crate::logf!("{line}");
+        }
+        present::feed_logs(&mut client.console, &app.log_cursor);
+    }
+    if quit {
         unsafe { TerminateProcess(GetCurrentProcess(), 0) };
     }
-    if console_tick.block {
+    if blocked {
         app.block.request(VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV);
     }
-    if !console_tick.pass.is_empty() {
+    if !blocked && !pass_edges.is_empty() {
         let handlers = app.keyboard.lock().unwrap().clone();
-        for edge in console_tick.pass {
+        for edge in pass_edges {
             let alt = i32::from(edge.alt);
             let up = i32::from(!edge.down);
             for &handler in &handlers {
@@ -435,6 +522,45 @@ fn tick_guarded(info: TickInfo) {
     render_frame(app, end_now);
     input::end_frame(&app.block);
     app.tick_thread.store(0, Ordering::Release);
+}
+
+struct GameEnv {
+    server: String,
+    fps: i32,
+}
+
+impl GameEnv {
+    fn new(server: String, fps: i32) -> Self {
+        GameEnv { server, fps }
+    }
+}
+
+impl HostEnv for GameEnv {
+    fn player(&self) -> Option<PlayerState> {
+        None
+    }
+
+    fn clock(&self) -> Option<(i32, i32)> {
+        let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe { GetLocalTime(&mut st) };
+        Some((i32::from(st.wHour), i32::from(st.wMinute)))
+    }
+
+    fn set_clock(&mut self, _hours: i32, _minutes: i32) {}
+
+    fn kill(&mut self) {}
+
+    fn fps(&self) -> i32 {
+        self.fps
+    }
+
+    fn server_name(&self) -> &str {
+        &self.server
+    }
+
+    fn set_clipboard(&mut self, text: &str) -> bool {
+        vimp_present::set_clipboard_text(text)
+    }
 }
 
 fn load_plugins() -> usize {
@@ -650,6 +776,37 @@ fn start_inner() {
         HOOK_VERSION
     );
     *app().hook_dir.write().unwrap() = hook_dir.clone();
+    let options = ClientOptions::load(Some(&hook_dir.join("vimp.ini")));
+    let runtime_config = options.runtime_config();
+    let shell = match ClientShell::open(
+        &options.server,
+        runtime_config.clone(),
+        Box::new(app().metrics.clone()),
+        Box::new(SystemClipboard),
+    ) {
+        Ok(shell) => {
+            crate::logf!(
+                "client: {} as {} at {}",
+                options.server,
+                options.name,
+                shell.server
+            );
+            shell
+        }
+        Err(err) => {
+            crate::logf!(
+                "client: cannot open {}: {err}; staying offline as {}",
+                options.server,
+                options.name
+            );
+            ClientShell::offline(
+                runtime_config,
+                Box::new(app().metrics.clone()),
+                Box::new(SystemClipboard),
+            )
+        }
+    };
+    *app().client.lock().unwrap() = shell;
     let game = {
         let mut attempts = 0;
         loop {

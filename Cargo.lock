@@ -2300,6 +2300,7 @@ name = "vimp-hook"
 version = "0.1.0"
 dependencies = [
  "iced-x86",
+ "vimp-client",
  "vimp-present",
  "vimp-ui",
  "windows-sys 0.61.2",

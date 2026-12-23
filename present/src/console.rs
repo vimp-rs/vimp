@@ -1239,6 +1239,13 @@ impl Console {
         self.output("Ctrl+F filters the lines, Ctrl+E keeps the errors, Ctrl+Up/Down picks a line, Enter opens its object, Ctrl+C copies it.");
     }
 
+    pub fn set_filter(&mut self, typed: &str) {
+        let f = filter_of(typed);
+        self.find.set(&f.text);
+        self.level = f.level;
+        self.sync_filter();
+    }
+
     pub fn run_line(&mut self, raw: &str) -> Option<ConsoleCommand> {
         let mut line = raw;
         while line.starts_with(' ') || line.starts_with('/') {
@@ -1250,12 +1257,7 @@ impl Console {
         match cmd.as_str() {
             "help" => self.help(&w[1..]),
             "clear" => self.clear(),
-            "filter" => {
-                let f = filter_of(&rest(line));
-                self.find.set(&f.text);
-                self.level = f.level;
-                self.sync_filter();
-            }
+            "filter" => self.set_filter(&rest(line)),
             "cmdlist" => {
                 let own: String = COMMANDS.iter().map(|s| format!(" {}", s.name)).collect();
                 self.output(&format!("Console:{own}"));

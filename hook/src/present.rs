@@ -5,9 +5,11 @@ use vimp_present::{
     Console, ConsoleCommand, ConsoleEvent, ConsoleKey, ConsoleKind, Mods, Presenter, RawHwnd,
     Scene,
 };
+use vimp_client::Part;
 use vimp_ui::metrics::Metrics;
-use vimp_ui::{Theme, Viewport};
+use vimp_ui::{BadgeView, DrawList, Theme, Viewport};
 
+use crate::client::ClientShell;
 use crate::input::KeyEdge;
 use crate::log::Level;
 use crate::overlay::OverlayItem;
@@ -55,13 +57,9 @@ pub fn console_key(vk: u32) -> Option<ConsoleKey> {
     })
 }
 
-fn handle_event(console: &mut Console, event: Option<ConsoleEvent>, commands: &mut Vec<ConsoleCommand>) {
+fn handle_event(console: &mut Console, event: Option<ConsoleEvent>, submits: &mut Vec<String>) {
     match event {
-        Some(ConsoleEvent::Submit(line)) => {
-            if let Some(command) = console.run_line(&line) {
-                commands.push(command);
-            }
-        }
+        Some(ConsoleEvent::Submit(line)) => submits.push(line),
         Some(ConsoleEvent::Copy(text)) => {
             let _ = vimp_present::set_clipboard_text(&text);
         }
@@ -79,15 +77,39 @@ pub fn process_console_keys(
     texts: &[String],
     mods: Mods,
 ) -> ConsoleTick {
+    let (mut tick, submits) = scan_console_keys(console, edges, texts, mods);
+    for line in submits {
+        if let Some(command) = console.run_line(&line) {
+            tick.commands.push(command);
+        }
+    }
+    tick
+}
+
+pub fn process_console_keys_host(
+    console: &mut Console,
+    edges: &[KeyEdge],
+    texts: &[String],
+    mods: Mods,
+) -> (ConsoleTick, Vec<String>) {
+    scan_console_keys(console, edges, texts, mods)
+}
+
+fn scan_console_keys(
+    console: &mut Console,
+    edges: &[KeyEdge],
+    texts: &[String],
+    mods: Mods,
+) -> (ConsoleTick, Vec<String>) {
     let mut pass = Vec::new();
     let mut block = false;
-    let mut commands = Vec::new();
+    let mut submits = Vec::new();
     for (index, edge) in edges.iter().enumerate() {
         if edge.vk == VK_F8 {
             block = true;
             if edge.down {
                 let event = console.handle_key(ConsoleKey::Toggle, mods);
-                handle_event(console, event, &mut commands);
+                handle_event(console, event, &mut submits);
             }
             continue;
         }
@@ -105,13 +127,13 @@ pub fn process_console_keys(
                 });
                 if let Some(key) = key {
                     let event = console.handle_key(key, edge_mods);
-                    handle_event(console, event, &mut commands);
+                    handle_event(console, event, &mut submits);
                 } else if !mods.ctrl && !edge.alt {
                     if let Some(text) = texts.get(index) {
                         for ch in text.chars() {
                             if ch >= '\u{20}' && ch != '\u{7f}' {
                                 let event = console.handle_key(ConsoleKey::Char(ch), edge_mods);
-                                handle_event(console, event, &mut commands);
+                                handle_event(console, event, &mut submits);
                             }
                         }
                     }
@@ -121,11 +143,7 @@ pub fn process_console_keys(
         }
         pass.push(*edge);
     }
-    ConsoleTick {
-        pass,
-        block,
-        commands,
-    }
+    (ConsoleTick { pass, block, commands: Vec::new() }, submits)
 }
 
 pub fn compose_scene(
@@ -168,6 +186,86 @@ pub fn compose_scene(
     }
     if console.is_open() {
         let list = console.render(viewport, theme, metrics, now);
+        scene.extend_draw_list(&list);
+    }
+    scene
+}
+
+pub fn compose_client_scene(
+    viewport: Viewport,
+    items: &[OverlayItem],
+    textures: &[PathBuf],
+    client: &mut ClientShell,
+    fps: i32,
+    now: u64,
+) -> Scene {
+    let mut scene = Scene::new(viewport);
+    scene.set_textures(textures.to_vec());
+    for item in items {
+        match item {
+            OverlayItem::Rect { x, y, w, h, rgba } => {
+                scene.push_overlay_rect(*x, *y, *w, *h, *rgba);
+            }
+            OverlayItem::Text {
+                text,
+                x,
+                y,
+                size,
+                rgba,
+                align,
+            } => {
+                scene.push_overlay_text(text, *x, *y, *size, *rgba, *align);
+            }
+            OverlayItem::Image {
+                texture,
+                x,
+                y,
+                w,
+                h,
+                opacity,
+            } => {
+                scene.push_overlay_image(*texture, *x, *y, *w, *h, *opacity);
+            }
+        }
+    }
+    client.ui.begin(viewport.width, viewport.height, now);
+    let mut hud = DrawList::new(client.ui.view);
+    let ui = &mut client.ui;
+    if !client.link.runtime().server_ui().is_off(Part::Chat) {
+        let chat_view = client.chat.view(
+            &ui.settings,
+            client.link.runtime().server_chat(),
+            ui.chat.len(),
+        );
+        ui.draw_chat(&mut hud, &chat_view);
+    }
+    ui.draw_notices(&mut hud);
+    if ui.link != 5 && !client.link.runtime().server_ui().is_off(Part::Badge) {
+        let ping = client
+            .link
+            .runtime()
+            .ping_ms()
+            .unwrap_or(0)
+            .min(i32::MAX as u64) as i32;
+        let badge = BadgeView {
+            link: ui.link,
+            server: client.server.clone(),
+            name: client.link.runtime().config.client.name.clone(),
+            reason: client.link_reason.clone(),
+            ping,
+            ver: String::new(),
+            ver_warn: false,
+        };
+        ui.draw_badge(&mut hud, &badge);
+    }
+    if client.host.settings.fps {
+        ui.draw_fps(&mut hud, fps);
+    }
+    scene.extend_draw_list(&hud);
+    if client.console.is_open() {
+        let list = client
+            .console
+            .render(viewport, &ui.theme, ui.metrics(), now);
         scene.extend_draw_list(&list);
     }
     scene
@@ -263,47 +361,50 @@ impl PresentHost {
 }
 
 pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], now: u64) {
-    let console_open = app
-        .console
-        .lock()
-        .map(|console| console.is_open())
-        .unwrap_or(false);
-    let Ok(mut host) = app.present.lock() else {
+    let Ok(mut client) = app.client.lock() else {
         return;
     };
-    if items.is_empty() && !console_open {
-        host.hide();
+    let hud_visible = client.console.is_open()
+        || client.chat.typing
+        || client.host.settings.fps
+        || !client.ui.chat.is_empty()
+        || !client.ui.notices.is_empty()
+        || client.ui.link != 5;
+    if items.is_empty() && !hud_visible {
+        if let Ok(mut host) = app.present.lock() {
+            host.hide();
+        }
         return;
     }
     let Some(game) = vimp_present::find_game_window() else {
-        host.hide();
+        if let Ok(mut host) = app.present.lock() {
+            host.hide();
+        }
         return;
     };
     let Some((_, _, width, height)) = vimp_present::game_client_area(game) else {
-        host.hide();
+        if let Ok(mut host) = app.present.lock() {
+            host.hide();
+        }
         return;
     };
     let viewport = Viewport::new(width, height, 1.0);
-    let scene = {
-        let Ok(mut console) = app.console.lock() else {
-            return;
-        };
-        let theme = Theme::default();
-        let scene = compose_scene(
-            viewport,
-            items,
-            textures,
-            &mut console,
-            &theme,
-            &app.metrics,
-            now,
-        );
-        if let Some(text) = console.take_copied() {
-            if !vimp_present::set_clipboard_text(&text) {
-                console.flash("NOT COPIED", now);
-            }
+    let scene = compose_client_scene(
+        viewport,
+        items,
+        textures,
+        &mut client,
+        app.fps.load(Ordering::Relaxed) as i32,
+        now,
+    );
+    if let Some(text) = client.console.take_copied() {
+        if !vimp_present::set_clipboard_text(&text) {
+            client.console.flash("NOT COPIED", now);
         }
-        scene
+    }
+    drop(client);
+    let Ok(mut host) = app.present.lock() else {
+        return;
     };
     host.render(game, &scene);
 }
@@ -311,6 +412,7 @@ pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], no
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vimp_client::{MemoryClipboard, RuntimeConfig};
     use vimp_ui::ApproxMetrics;
 
     fn edge(vk: u32, down: bool) -> KeyEdge {
@@ -399,6 +501,67 @@ mod tests {
         assert!(open.items()[overlay_only.len()..]
             .iter()
             .any(|item| matches!(item, vimp_present::Item::Text(run) if run.text == "first line")));
+    }
+
+    #[test]
+    fn client_scene_draws_hud_chat_notices_badge_fps_and_console() {
+        let viewport = Viewport::new(1600, 900, 1.0);
+        let mut client = ClientShell::offline(
+            RuntimeConfig::new("Ana"),
+            Box::new(ApproxMetrics),
+            Box::new(MemoryClipboard::default()),
+        );
+        client.server = "play.example".into();
+        client.ui.now = 10;
+        client.ui.chat_line("Ana", "hello there", client.ui.theme.aqua);
+        client.ui.notice("", "Connected to play.example", client.ui.theme.ok);
+        client.ui.set_link(1);
+        client.host.settings.fps = true;
+        client.console.open();
+        client.console.log("console line");
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, 20);
+        let texts: Vec<&str> = scene
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                vimp_present::Item::Text(run) => Some(run.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("hello there")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Connected to play.example")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("play.example")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("60")), "{texts:?}");
+        assert!(texts.contains(&"CONSOLE"), "{texts:?}");
+        assert!(texts.contains(&"console line"), "{texts:?}");
+
+        client.console.close();
+        client.ui.chat.clear();
+        client.ui.notices.clear();
+        client.ui.set_link(5);
+        client.host.settings.fps = false;
+        let empty = compose_client_scene(viewport, &[], &[], &mut client, 60, 30);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn host_console_keys_return_submits_without_running_them() {
+        let mut console = Console::new();
+        console.open();
+        let edges = [edge(0x48, true), edge(0x49, true), edge(VK_RETURN, true)];
+        let texts = ["h".to_string(), "i".to_string(), "\r".into()];
+        let (tick, submits) =
+            process_console_keys_host(&mut console, &edges, &texts, Mods::default());
+        assert!(tick.block);
+        assert!(tick.commands.is_empty());
+        assert_eq!(submits, vec!["hi".to_string()]);
+        assert_eq!(console.input(), "");
+        let lines: Vec<&str> = console.lines().map(|line| line.text.as_str()).collect();
+        assert!(lines.contains(&"hi"), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("no command hi here")),
+            "{lines:?}"
+        );
     }
 
     #[test]

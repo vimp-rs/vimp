@@ -283,6 +283,19 @@ pub struct PlayerState {
     pub alive: bool,
 }
 
+impl PlayerState {
+    pub fn pose(&self) -> vimp_proto::Pose {
+        vimp_proto::Pose {
+            pos: self.pos,
+            heading: self.heading_rad.to_degrees().rem_euclid(360.0),
+            vel: [0.0; 3],
+            flags: 0,
+            rot: [0.0; 2],
+            spin: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RangePlayer {
     pub id: u16,

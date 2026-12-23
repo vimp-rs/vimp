@@ -1,15 +1,20 @@
 pub mod chat;
 pub mod chatcmd;
+pub mod config;
 pub mod host;
 pub mod playback;
 pub mod resmon;
 pub mod roster;
 pub mod runtime;
 pub mod serverui;
+pub mod transport;
 pub mod world;
 
 pub use chat::{
     line_text, picked_text, ChatContext, ChatController, ChatEvent, ChatKey, ChatMods, Clipboard, MemoryClipboard,
+};
+pub use config::{
+    parse_endpoint, resolve_endpoint, ClientOptions, EndpointError, Ini, DEFAULT_PORT, DEFAULT_SERVER,
 };
 pub use host::{
     console_spec, setting_spec, ConsoleKind, ConsoleSettings, ConsoleSpec, Host, HostAction, HostEnv, PlayerState,
@@ -22,4 +27,5 @@ pub use resmon::{
 pub use roster::Entry;
 pub use runtime::{ClientRuntime, ConnectionState, Protocol, RuntimeConfig, RuntimeEvent};
 pub use serverui::{Off, Part};
+pub use transport::{ClientLink, LinkStats, LinkStep, UdpTransport, MAX_DATAGRAM, RECEIVE_BATCH};
 pub use world::{RemotePlayer, RemotePose, RemoteWorld};
