@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use vimp_net::{ClientConfig, ClientCore, Phase, SendError};
 use vimp_proto::{blob, Item, Pose};
@@ -62,6 +62,9 @@ pub struct RuntimeConfig {
     pub remote_timeout_ms: u64,
     pub conn_lost_after_ms: u64,
     pub conn_lost_countdown_ms: u64,
+    pub tag_height: f32,
+    pub pause_hide_hud: bool,
+    pub list_key_vk: i32,
 }
 
 impl RuntimeConfig {
@@ -73,6 +76,9 @@ impl RuntimeConfig {
             remote_timeout_ms: 5000,
             conn_lost_after_ms: 3000,
             conn_lost_countdown_ms: 15000,
+            tag_height: 1.0,
+            pause_hide_hud: true,
+            list_key_vk: 0x72,
         }
     }
 }
@@ -97,6 +103,8 @@ pub struct ClientRuntime {
     lost_at: u64,
     events: Vec<RuntimeEvent>,
     moves_sent: u64,
+    sent_health: Option<i32>,
+    max_health: i32,
 }
 
 fn state_of(net: &ClientCore) -> ConnectionState {
@@ -154,6 +162,8 @@ impl ClientRuntime {
             lost_at: 0,
             events: Vec::new(),
             moves_sent: 0,
+            sent_health: None,
+            max_health: 100,
         }
     }
 
@@ -260,6 +270,26 @@ impl ClientRuntime {
         self.moves_sent
     }
 
+    pub fn sent_health(&self) -> Option<i32> {
+        self.sent_health
+    }
+
+    pub fn max_health(&self) -> i32 {
+        self.world
+            .players()
+            .filter(|p| p.kind == vimp_proto::ENTITY_PLAYER && p.have_health)
+            .map(|p| i32::from(p.health))
+            .fold(self.max_health, i32::max)
+    }
+
+    pub fn set_sent_health(&mut self, packed: Option<i32>) {
+        if let Some(value) = packed {
+            let low = (value & 0xFFFF) as u16 as i16;
+            self.max_health = self.max_health.max(i32::from(low));
+        }
+        self.sent_health = packed;
+    }
+
     pub fn roster(&self) -> &BTreeMap<u16, String> {
         &self.roster
     }
@@ -338,6 +368,10 @@ impl ClientRuntime {
         self.convars.clear();
         self.server_ui = Off::default();
         self.resmon.reset_server();
+        self.sent_health = None;
+        if let Some(legacy) = self.net.legacy_mut() {
+            legacy.hello_net(blob::NET_PLAYER_BASELINE);
+        }
         let _ = self.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
         let _ = self.send_blob(blob::KIND_HELLO_CHAT, &[]);
         let _ = self.send_blob(blob::KIND_HELLO_PLAYERS, &[]);
@@ -388,6 +422,7 @@ impl ClientRuntime {
 
     fn clear_session(&mut self) {
         self.world.clear();
+        self.sent_health = None;
         self.blob_asm = blob::Asm::default();
         self.roster.clear();
         self.roster_on = false;
@@ -484,14 +519,100 @@ impl ClientRuntime {
         }
     }
 
-    fn drain_v3_blobs(&mut self, now: u64) {
+    fn drain_v3_items(&mut self, now: u64) {
         let items = self.net.take_v3_items();
+        let my_id = self.player_id();
         for item in items {
-            if let Item::Blob { kind, more, data } = item {
-                if let Some((kind, body)) = self.blob_asm.push(kind, more, &data) {
-                    self.handle_blob(kind, &body, now);
+            match item {
+                Item::Blob { kind, more, data } => {
+                    if let Some((kind, body)) = self.blob_asm.push(kind, more, &data) {
+                        self.handle_blob(kind, &body, now);
+                    }
                 }
+                Item::Entity { net, owner, kind, local } => {
+                    if Some(net) == my_id || (local != 0 && Some(owner) == my_id) {
+                        continue;
+                    }
+                    self.world.set_entity(net, owner, kind, now);
+                }
+                Item::PlayerBaseline { net, t, pose } => {
+                    if Some(net) == my_id {
+                        continue;
+                    }
+                    let gameplay = self
+                        .net
+                        .v3()
+                        .is_some_and(|v3| v3.features() & FEATURE_GAMEPLAY_V3 != 0);
+                    if !gameplay {
+                        continue;
+                    }
+                    self.world.apply_baseline(net, t, pose, now);
+                }
+                Item::Gone { net } => {
+                    self.world.forget(net);
+                }
+                Item::Node { net, node, version, data } => {
+                    self.world.apply_node(net, node, version, &data, now);
+                }
+                Item::Event { net, event, .. } => {
+                    self.world.apply_event(net, event, now);
+                }
+                Item::Claim { .. } => {}
             }
+        }
+    }
+
+    fn sync_legacy_remotes(&mut self, now: u64) {
+        struct LegacyRemote {
+            net: u16,
+            owner: u16,
+            kind: u8,
+            samples: Vec<(u32, Pose)>,
+            nodes: Vec<(u8, u16, Vec<u8>)>,
+        }
+        let Some(legacy) = self.net.legacy() else { return };
+        let remotes: Vec<LegacyRemote> = legacy
+            .remotes
+            .iter()
+            .map(|(&net, remote)| {
+                let mut samples = Vec::with_capacity(remote.timeline.len());
+                for i in 0..remote.timeline.len() {
+                    if let Some((t, pose)) = remote.timeline.nth(i) {
+                        samples.push((t, pose));
+                    }
+                }
+                let nodes = remote
+                    .nodes
+                    .iter()
+                    .map(|(&node, (version, data))| (node, *version, data.clone()))
+                    .collect();
+                LegacyRemote { net, owner: remote.owner, kind: remote.kind, samples, nodes }
+            })
+            .collect();
+        let present: BTreeSet<u16> = remotes.iter().map(|r| r.net).collect();
+        let gone: Vec<u16> = self.world.nets().filter(|net| !present.contains(net)).collect();
+        for net in gone {
+            self.world.forget(net);
+        }
+        for remote in remotes {
+            self.world.set_entity(remote.net, remote.owner, remote.kind, now);
+            for (t, pose) in remote.samples {
+                self.world.apply_legacy_pose(remote.net, t, pose, now);
+            }
+            for (node, version, data) in remote.nodes {
+                self.world.apply_node(remote.net, node, version, &data, now);
+            }
+        }
+    }
+
+    fn drain_legacy_events(&mut self, now: u64) {
+        let events = self
+            .net
+            .legacy_mut()
+            .map(|legacy| std::mem::take(&mut legacy.events))
+            .unwrap_or_default();
+        for (net, _t, event, _data) in events {
+            self.world.apply_event(net, event, now);
         }
     }
 
@@ -534,8 +655,10 @@ impl ClientRuntime {
         }
         self.sync_state();
         if self.net.is_v3() {
-            self.drain_v3_blobs(now);
+            self.drain_v3_items(now);
         } else if self.net.is_legacy() {
+            self.sync_legacy_remotes(now);
+            self.drain_legacy_events(now);
             self.drain_legacy_blobs(now);
         }
         true
@@ -544,23 +667,16 @@ impl ClientRuntime {
     pub fn remote_poses(&mut self, now: u64) -> Vec<RemotePose> {
         let expired = self.world.remove_expired(now);
         if !expired.is_empty() {
+            if let Some(legacy) = self.net.legacy_mut() {
+                for net in &expired {
+                    legacy.remotes.remove(net);
+                }
+            }
             self.events.push(RuntimeEvent::RemotesExpired(expired));
         }
         let Some(server_now) = self.server_now(now) else { return Vec::new() };
         let render_time = server_now.wrapping_sub(self.config.interpolation_delay_ms);
-        if self.net.is_v3() {
-            self.world.playback(render_time)
-        } else if let Some(legacy) = self.net.legacy() {
-            legacy
-                .remotes
-                .iter()
-                .filter_map(|(&net, remote)| {
-                    remote.timeline.at(render_time).map(|pose| RemotePose { net, pose })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        }
+        self.world.playback(render_time)
     }
 
     pub fn bye(&mut self) -> Vec<u8> {

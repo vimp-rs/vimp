@@ -1,16 +1,78 @@
 use std::collections::BTreeMap;
-use vimp_proto::Pose as GamePose;
-use vimp_wire::SnapshotEntry;
+use vimp_proto::{
+    newer16, read_health, read_vehicle, read_weapon, Pose as GamePose, ENTITY_PLAYER, EVENT_SHOOT,
+    NODE_HEALTH, NODE_IDENTITY, NODE_TYPING, NODE_VEHICLE, NODE_WEAPON,
+};
+use vimp_wire::{Pose as WirePose, SnapshotEntry};
 
 use crate::playback::PoseTimeline;
+
+pub const MIRROR_ID: u16 = 0xFFFF;
+pub const TYPING_SHOW_MS: u64 = 12_000;
 
 #[derive(Debug)]
 pub struct RemotePlayer {
     pub net: u16,
+    pub owner: u16,
+    pub kind: u8,
+    pub name: String,
     pub timeline: PoseTimeline,
     pub last_entry_time: u32,
     pub last_seen_local_ms: u64,
     pub samples_received: u64,
+    pub baseline_at: Option<u32>,
+    pub nodes: BTreeMap<u8, (u16, Vec<u8>)>,
+    pub typing_version: u16,
+    pub have_health: bool,
+    pub health: i16,
+    pub dead: bool,
+    pub aiming: bool,
+    pub weapon: u64,
+    pub veh_net: u16,
+    pub seat: i8,
+    pub last_shot_local_ms: u64,
+    pub typing_on: bool,
+    pub typing_at: u64,
+}
+
+impl RemotePlayer {
+    fn new(net: u16, owner: u16, kind: u8) -> Self {
+        RemotePlayer {
+            net,
+            owner,
+            kind,
+            name: String::new(),
+            timeline: PoseTimeline::default(),
+            last_entry_time: 0,
+            last_seen_local_ms: 0,
+            samples_received: 0,
+            baseline_at: None,
+            nodes: BTreeMap::new(),
+            typing_version: 0,
+            have_health: false,
+            health: 0,
+            dead: false,
+            aiming: false,
+            weapon: 0,
+            veh_net: 0,
+            seat: 0,
+            last_shot_local_ms: 0,
+            typing_on: false,
+            typing_at: 0,
+        }
+    }
+
+    pub fn spawned(&self) -> bool {
+        !self.timeline.is_empty()
+    }
+
+    pub fn last_pose(&self) -> Option<GamePose> {
+        self.timeline.last().map(|pose| pose.to_legacy())
+    }
+
+    pub fn typing_now(&self, now: u64) -> bool {
+        self.typing_on && now >= self.typing_at && now.saturating_sub(self.typing_at) < TYPING_SHOW_MS
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,17 +93,107 @@ impl RemoteWorld {
     }
 
     pub fn apply_entry(&mut self, entry: SnapshotEntry, now: u64) {
-        let player = self.players.entry(entry.net).or_insert_with(|| RemotePlayer {
-            net: entry.net,
-            timeline: PoseTimeline::default(),
-            last_entry_time: entry.time,
-            last_seen_local_ms: now,
-            samples_received: 0,
-        });
+        let player = self
+            .players
+            .entry(entry.net)
+            .or_insert_with(|| RemotePlayer::new(entry.net, entry.net, ENTITY_PLAYER));
         player.timeline.push(entry.time, entry.pose);
         player.last_entry_time = player.timeline.last_t().unwrap_or(entry.time);
         player.last_seen_local_ms = now;
         player.samples_received += 1;
+    }
+
+    pub fn set_entity(&mut self, net: u16, owner: u16, kind: u8, now: u64) {
+        let fresh = !self.players.contains_key(&net);
+        let player = self
+            .players
+            .entry(net)
+            .or_insert_with(|| RemotePlayer::new(net, owner, kind));
+        let changed = player.owner != owner || player.kind != kind;
+        player.owner = owner;
+        player.kind = kind;
+        if fresh || changed {
+            player.last_seen_local_ms = now;
+        }
+    }
+
+    pub fn apply_baseline(&mut self, net: u16, t: u32, pose: GamePose, now: u64) {
+        let mut player = RemotePlayer::new(net, net, ENTITY_PLAYER);
+        player.baseline_at = Some(t);
+        player.timeline.push(t, WirePose::from_legacy(&pose));
+        player.last_entry_time = t;
+        player.last_seen_local_ms = now;
+        player.samples_received = 1;
+        self.players.insert(net, player);
+    }
+
+    pub fn apply_legacy_pose(&mut self, net: u16, t: u32, pose: GamePose, now: u64) -> bool {
+        let Some(player) = self.players.get_mut(&net) else { return false };
+        if player.baseline_at.is_some_and(|floor| (t.wrapping_sub(floor) as i32) < 0) {
+            return false;
+        }
+        let pushed = player.timeline.push(t, WirePose::from_legacy(&pose));
+        if pushed {
+            player.last_entry_time = player.timeline.last_t().unwrap_or(t);
+            player.samples_received += 1;
+            player.last_seen_local_ms = now;
+        }
+        player.last_entry_time = player.timeline.last_t().unwrap_or(player.last_entry_time);
+        pushed
+    }
+
+    pub fn apply_node(&mut self, net: u16, node: u8, version: u16, data: &[u8], now: u64) -> bool {
+        let Some(player) = self.players.get_mut(&net) else { return false };
+        if node == NODE_TYPING {
+            if data.is_empty() || !newer16(version, player.typing_version) {
+                return false;
+            }
+            player.typing_version = version;
+            player.typing_on = data[0] == 1;
+            player.typing_at = now;
+            player.last_seen_local_ms = now;
+            return true;
+        }
+        let take = player.nodes.get(&node).is_none_or(|(v, _)| newer16(version, *v));
+        if !take {
+            return false;
+        }
+        match node {
+            NODE_IDENTITY => player.name = String::from_utf8_lossy(data).into_owned(),
+            NODE_HEALTH => {
+                if let Some((health, dead)) = read_health(data) {
+                    player.have_health = true;
+                    player.health = health;
+                    player.dead = dead;
+                }
+            }
+            NODE_WEAPON => {
+                if let Some((weapon, aiming)) = read_weapon(data) {
+                    player.weapon = weapon;
+                    player.aiming = aiming;
+                }
+            }
+            NODE_VEHICLE => {
+                if let Some((veh, seat)) = read_vehicle(data) {
+                    player.veh_net = veh;
+                    player.seat = seat;
+                }
+            }
+            _ => {}
+        }
+        player.nodes.insert(node, (version, data.to_vec()));
+        player.last_seen_local_ms = now;
+        true
+    }
+
+    pub fn apply_event(&mut self, net: u16, event: u8, now: u64) -> bool {
+        if event != EVENT_SHOOT {
+            return false;
+        }
+        let Some(player) = self.players.get_mut(&net) else { return false };
+        player.last_shot_local_ms = now;
+        player.last_seen_local_ms = now;
+        true
     }
 
     pub fn remove_expired(&mut self, now: u64) -> Vec<u16> {
@@ -74,6 +226,10 @@ impl RemoteWorld {
         self.players.get(&net)
     }
 
+    pub fn players(&self) -> impl Iterator<Item = &RemotePlayer> + '_ {
+        self.players.values()
+    }
+
     pub fn contains(&self, net: u16) -> bool {
         self.players.contains_key(&net)
     }
@@ -102,6 +258,7 @@ impl RemoteWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vimp_proto::{appearance, health, vehicle, weapon};
     use vimp_wire::Pose as WirePose;
 
     fn wire_pose(x: f32, heading_deg: f32) -> WirePose {
@@ -112,6 +269,10 @@ mod tests {
             flags: 1,
             rot: [0.0, 0.0],
         }
+    }
+
+    fn game_pose(x: f32) -> GamePose {
+        GamePose { pos: [x, 5.0, 10.0], heading: 90.0, vel: [0.0; 3], flags: 0, rot: [0.0; 2], spin: None }
     }
 
     #[test]
@@ -144,5 +305,76 @@ mod tests {
         assert!(world.contains(2));
         assert_eq!(world.remove_expired(2000), vec![2]);
         assert!(world.is_empty());
+    }
+
+    #[test]
+    fn nodes_decode_metadata_health_weapon_vehicle_name_and_typing() {
+        let mut world = RemoteWorld::new(1000);
+        world.set_entity(9, 9, ENTITY_PLAYER, 10);
+        assert!(world.apply_node(9, NODE_IDENTITY, 1, b"Ben", 10));
+        assert!(world.apply_node(9, NODE_HEALTH, 1, &health(64, false), 10));
+        assert!(world.apply_node(9, NODE_WEAPON, 1, &weapon(0x1234, true), 10));
+        assert!(world.apply_node(9, NODE_VEHICLE, 1, &vehicle(77, -1), 10));
+        assert!(world.apply_node(9, NODE_TYPING, 1, &[1], 100));
+        let p = world.get(9).unwrap();
+        assert_eq!(p.name, "Ben");
+        assert!(p.have_health);
+        assert_eq!(p.health, 64);
+        assert!(!p.dead);
+        assert_eq!((p.weapon, p.aiming), (0x1234, true));
+        assert_eq!((p.veh_net, p.seat), (77, -1));
+        assert!(p.typing_now(100));
+        assert!(p.typing_now(11_099));
+        assert!(p.typing_now(12_099));
+        assert!(!p.typing_now(12_100));
+
+        assert!(!world.apply_node(9, NODE_HEALTH, 1, &health(10, true), 20));
+        assert!(!world.apply_node(9, NODE_TYPING, 1, &[0], 200));
+        assert!(world.apply_node(9, NODE_TYPING, 2, &[0], 200));
+        let p = world.get(9).unwrap();
+        assert!(!p.typing_now(200));
+        assert!(world.apply_node(9, NODE_HEALTH, 2, &health(10, true), 30));
+        assert!(world.apply_node(9, NODE_WEAPON, 2, &weapon(0, false), 30));
+        assert!(world.apply_node(9, NODE_VEHICLE, 2, &vehicle(0, 0), 30));
+        assert!(world.apply_node(9, NODE_IDENTITY, 2, b"Ben2", 30));
+        let p = world.get(9).unwrap();
+        assert_eq!((p.health, p.dead), (10, true));
+        assert_eq!((p.weapon, p.aiming), (0, false));
+        assert_eq!((p.veh_net, p.seat), (0, 0));
+        assert_eq!(p.name, "Ben2");
+        assert!(p.nodes.contains_key(&NODE_WEAPON));
+        assert!(!p.nodes.contains_key(&NODE_TYPING));
+        assert!(!world.apply_node(9, NODE_TYPING, 2, &[], 40));
+        assert!(!world.apply_node(404, NODE_HEALTH, 1, &health(5, false), 40));
+        assert!(world.apply_node(9, vimp_proto::NODE_APPEARANCE, 1, &appearance(1, 2), 40));
+    }
+
+    #[test]
+    fn legacy_poses_respect_baseline_floor_and_deduplicate() {
+        let mut world = RemoteWorld::new(5000);
+        world.apply_baseline(9, 1000, game_pose(7.0), 10);
+        assert!(world.get(9).unwrap().spawned());
+        assert!(!world.apply_legacy_pose(9, 900, game_pose(1.0), 20));
+        assert!(!world.apply_legacy_pose(9, 1000, game_pose(7.0), 20));
+        assert!(!world.apply_legacy_pose(9, 1000, game_pose(7.0), 20));
+        assert!(world.apply_legacy_pose(9, 1100, game_pose(8.0), 30));
+        let p = world.get(9).unwrap();
+        assert_eq!(p.samples_received, 2);
+        assert_eq!(p.last_entry_time, 1100);
+        assert_eq!(p.last_seen_local_ms, 30);
+        let at = world.playback(1000);
+        assert_eq!(at.len(), 1);
+        assert_eq!(at[0].pose.pos[0], 7.0);
+    }
+
+    #[test]
+    fn events_stamp_shots_and_only_for_known_remotes() {
+        let mut world = RemoteWorld::new(1000);
+        assert!(!world.apply_event(9, EVENT_SHOOT, 50));
+        world.set_entity(9, 9, ENTITY_PLAYER, 10);
+        assert!(!world.apply_event(9, 1, 50));
+        assert_eq!(world.get(9).unwrap().last_shot_local_ms, 0);
+        assert!(world.apply_event(9, EVENT_SHOOT, 50));
+        assert_eq!(world.get(9).unwrap().last_shot_local_ms, 50);
     }
 }

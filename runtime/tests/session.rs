@@ -148,12 +148,75 @@ fn legacy_fallback_plays_back_legacy_remotes_and_sends_moves() {
     let snapshot = Msg::snapshot_with_ack(1, &[Moved { net: 9, t: 5000, pose: legacy_pose }], None);
     assert!(runtime.on_datagram(&snapshot, 7));
 
+    let node_identity = Msg::Rel {
+        seq: 2,
+        item: Item::Node { net: 9, node: vimp_proto::NODE_IDENTITY, version: 1, data: b"Ben".to_vec() },
+    }
+    .encode();
+    assert!(runtime.on_datagram(&node_identity, 7));
+    let node_health = Msg::Rel {
+        seq: 3,
+        item: Item::Node {
+            net: 9,
+            node: vimp_proto::NODE_HEALTH,
+            version: 1,
+            data: vimp_proto::health(64, false),
+        },
+    }
+    .encode();
+    assert!(runtime.on_datagram(&node_health, 7));
+    let node_weapon = Msg::Rel {
+        seq: 4,
+        item: Item::Node {
+            net: 9,
+            node: vimp_proto::NODE_WEAPON,
+            version: 1,
+            data: vimp_proto::weapon(0x1234, true),
+        },
+    }
+    .encode();
+    assert!(runtime.on_datagram(&node_weapon, 7));
+    let node_typing = Msg::Rel {
+        seq: 5,
+        item: Item::Node { net: 9, node: vimp_proto::NODE_TYPING, version: 1, data: vec![1] },
+    }
+    .encode();
+    assert!(runtime.on_datagram(&node_typing, 7));
+    let event = Msg::Rel {
+        seq: 6,
+        item: Item::Event { net: 9, t: 5000, event: vimp_proto::EVENT_SHOOT, data: Vec::new() },
+    }
+    .encode();
+    assert!(runtime.on_datagram(&event, 8));
+
     let poses = runtime.remote_poses(10);
     assert_eq!(poses.len(), 1);
     assert_eq!(poses[0].net, 9);
     assert_eq!(poses[0].pose.pos, [7.0, 8.0, 9.0]);
     assert_eq!(poses[0].pose.heading, 90.0);
     assert_eq!(poses[0].pose.flags, 2);
+
+    let remote = runtime.world().get(9).unwrap();
+    assert_eq!(remote.name, "Ben");
+    assert!(remote.have_health && !remote.dead);
+    assert_eq!(remote.health, 64);
+    assert_eq!((remote.weapon, remote.aiming), (0x1234, true));
+    assert!(remote.typing_now(7));
+    assert!(!remote.typing_now(12_007));
+    assert_eq!(remote.last_shot_local_ms, 8);
+    assert_eq!(remote.samples_received, 1);
+    assert_eq!(runtime.max_health(), 100);
+
+    runtime.set_sent_health(Some(0x0000_0040));
+    assert_eq!(runtime.sent_health(), Some(64));
+    assert_eq!(runtime.max_health(), 100);
+    let poses = runtime.remote_poses(6000);
+    assert!(poses.is_empty());
+    assert!(runtime.world().is_empty());
+    assert!(runtime
+        .take_events()
+        .iter()
+        .any(|e| matches!(e, RuntimeEvent::RemotesExpired(nets) if nets == &vec![9])));
 
     let outgoing = runtime.tick(10, Some(&legacy_pose));
     assert!(!outgoing.is_empty());

@@ -420,6 +420,11 @@ fn tick_guarded(info: TickInfo) {
         let mut env = GameEnv::new(client.server.clone(), app.fps.load(Ordering::Relaxed) as i32);
         let outcome = client.step(now, &mut env);
         quit |= outcome.quit;
+        for edge in &edges {
+            if edge.down {
+                client.handle_list_key(edge.vk, &env);
+            }
+        }
         present::feed_logs(&mut client.console, &app.log_cursor);
         let (console_tick, submits) = present::process_console_keys_host(
             &mut client.console,

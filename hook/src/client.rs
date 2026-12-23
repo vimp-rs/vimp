@@ -3,7 +3,37 @@ use vimp_client::{
     HostAction, HostEnv, JoinProgress, Part, Protocol, RuntimeConfig, RuntimeEvent, Tone,
 };
 use vimp_present::Console;
-use vimp_ui::{JoinScreenView, Metrics, Theme, UiState};
+use vimp_ui::{
+    key_ini_name, merge_rows, row_distance, Cam, HudRemote, JoinScreenView, ListRow, Metrics, Projection, TagView,
+    Theme, UiState,
+};
+
+#[derive(Clone, Debug)]
+pub struct HudFrame {
+    pub me_valid: bool,
+    pub me_pos: [f32; 3],
+    pub cam: Cam,
+    pub projection: Projection,
+    pub me_talking: bool,
+    pub remotes: Vec<HudRemote>,
+    pub rows: Vec<ListRow>,
+    pub extra_tags: Vec<TagView>,
+}
+
+impl Default for HudFrame {
+    fn default() -> Self {
+        HudFrame {
+            me_valid: false,
+            me_pos: [0.0; 3],
+            cam: Cam::default(),
+            projection: Projection::default(),
+            me_talking: false,
+            remotes: Vec::new(),
+            rows: Vec::new(),
+            extra_tags: Vec::new(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShellOutcome {
@@ -85,6 +115,7 @@ pub struct ClientShell {
     pub console: Console,
     pub chat: ChatController,
     pub ui: UiState,
+    pub hud: HudFrame,
     pub server: String,
     pub link_reason: String,
     pub join_progress: JoinProgress,
@@ -140,6 +171,7 @@ impl ClientShell {
             console: Console::new(),
             chat: ChatController::new(),
             ui: UiState::with_metrics(metrics),
+            hud: HudFrame::default(),
             server: label,
             link_reason: String::new(),
             join_progress: JoinProgress::default(),
@@ -185,10 +217,97 @@ impl ClientShell {
     }
 
     fn sync_settings(&mut self) {
+        let tag_height = self.link.runtime().config.tag_height;
+        let list_key_vk = self.link.runtime().config.list_key_vk;
         let settings = &self.host.settings;
         self.ui.settings.tag_range = settings.tag_range;
         self.ui.settings.scale = settings.ui_scale;
+        self.ui.settings.tag_height = tag_height;
+        self.ui.settings.list_key_vk = list_key_vk;
+        self.ui.settings.list_key = key_ini_name(list_key_vk);
         self.ui.settings.validate();
+    }
+
+    pub fn handle_list_key(&mut self, vk: u32, env: &dyn HostEnv) -> bool {
+        if vk == self.ui.settings.list_key_vk as u32 && !env.menu_open() {
+            self.ui.toggle_player_list();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn update_hud_state(&mut self, env: &dyn HostEnv) {
+        let loadscreen = env.loadscreen();
+        self.ui.loadscreen = loadscreen;
+        self.ui.pause_hud =
+            loadscreen || (self.link.runtime().config.pause_hide_hud && env.menu_open());
+    }
+
+    fn refresh_hud(&mut self, now: u64, env: &dyn HostEnv) {
+        if self.link.runtime().player_id().is_some() {
+            if let Some(health) = env.local_health() {
+                self.link.runtime_mut().set_sent_health(Some(health));
+            }
+        }
+        let rt = self.link.runtime();
+        self.ui.sent_health = rt.sent_health();
+        self.ui.max_health = self.ui.max_health.max(rt.max_health());
+        let player = env.player();
+        let me_valid = player.is_some();
+        let me_pos = player.map(|p| p.pos).unwrap_or([0.0; 3]);
+        let cam = env.camera().unwrap_or_default();
+        let projection = env.projection();
+        let voice_on = env.voice_on();
+        let remotes: Vec<HudRemote> = rt
+            .world()
+            .players()
+            .map(|p| HudRemote {
+                id: p.net,
+                name: p.name.clone(),
+                kind: p.kind,
+                spawned: p.spawned(),
+                pos: p.last_pose().map(|pose| pose.pos).unwrap_or([0.0; 3]),
+                have_health: p.have_health,
+                health: p.health,
+                dead: p.dead,
+                aiming: p.aiming,
+                weapon: p.weapon,
+                veh_net: p.veh_net,
+                seat: p.seat,
+                last_shot_local_ms: p.last_shot_local_ms,
+                talking: voice_on && env.voice_talking(p.net),
+                typing: p.typing_now(now),
+            })
+            .collect();
+        let my_id = rt.player_id().map(i32::from).unwrap_or(-1);
+        let seen: Vec<ListRow> = remotes
+            .iter()
+            .filter(|r| r.kind == vimp_ui::PLAYER_KIND && r.id != vimp_ui::MIRROR_ID)
+            .map(|r| ListRow {
+                id: r.id,
+                name: r.name.clone(),
+                dist: row_distance(r, me_valid, me_pos),
+                near: true,
+            })
+            .collect();
+        let rows = merge_rows(seen, rt.roster(), my_id);
+        let me_talking = voice_on && env.voice_self_talking();
+        let extra_tags = if me_valid && !self.ui.pause_hud {
+            env.extra_tags(me_pos, cam, now, &self.ui.theme)
+        } else {
+            Vec::new()
+        };
+        self.hud = HudFrame {
+            me_valid,
+            me_pos,
+            cam,
+            projection,
+            me_talking,
+            remotes,
+            rows,
+            extra_tags,
+        };
     }
 
     pub fn submit_console(&mut self, line: &str, now: u64, env: &mut dyn HostEnv) -> ShellOutcome {
@@ -360,9 +479,11 @@ impl ClientShell {
     fn sync_link(&mut self, now: u64) {
         let (link, reason) = self.link_status(now);
         if link != self.ui.link {
-            if let Some(text) = link_notice(link, &self.server) {
-                let colour = if link == 1 { self.ui.theme.ok } else { self.ui.theme.danger };
-                self.ui.notice("", text, colour);
+            if !self.link.runtime().server_ui().is_off(Part::Notices) {
+                if let Some(text) = link_notice(link, &self.server) {
+                    let colour = if link == 1 { self.ui.theme.ok } else { self.ui.theme.danger };
+                    self.ui.notice("", text, colour);
+                }
             }
             self.ui.set_link(link);
         }
@@ -518,6 +639,8 @@ impl ClientShell {
         self.refresh_names(env);
         self.update_join(now);
         self.sync_link(now);
+        self.update_hud_state(env);
+        self.refresh_hud(now, env);
         outcome
     }
 }
@@ -547,6 +670,15 @@ mod tests {
         test_line: RefCell<Option<String>>,
         gpu_arg: RefCell<String>,
         devtools: Cell<bool>,
+        health: Cell<Option<i32>>,
+        camera: RefCell<Option<Cam>>,
+        projection: Cell<Projection>,
+        menu: Cell<bool>,
+        loadscreen: Cell<bool>,
+        voice: Cell<bool>,
+        talkers: RefCell<Vec<u16>>,
+        self_talking: Cell<bool>,
+        extra_tags: RefCell<Vec<TagView>>,
     }
 
     impl TestEnv {
@@ -565,6 +697,15 @@ mod tests {
                 test_line: RefCell::new(None),
                 gpu_arg: RefCell::new(String::new()),
                 devtools: Cell::new(false),
+                health: Cell::new(None),
+                camera: RefCell::new(None),
+                projection: Cell::new(Projection::default()),
+                menu: Cell::new(false),
+                loadscreen: Cell::new(false),
+                voice: Cell::new(false),
+                talkers: RefCell::new(Vec::new()),
+                self_talking: Cell::new(false),
+                extra_tags: RefCell::new(Vec::new()),
             }
         }
     }
@@ -631,6 +772,42 @@ mod tests {
 
         fn nui_devtools(&mut self) -> bool {
             self.devtools.get()
+        }
+
+        fn local_health(&self) -> Option<i32> {
+            self.health.get()
+        }
+
+        fn camera(&self) -> Option<Cam> {
+            *self.camera.borrow()
+        }
+
+        fn projection(&self) -> Projection {
+            self.projection.get()
+        }
+
+        fn menu_open(&self) -> bool {
+            self.menu.get()
+        }
+
+        fn loadscreen(&self) -> bool {
+            self.loadscreen.get()
+        }
+
+        fn voice_on(&self) -> bool {
+            self.voice.get()
+        }
+
+        fn voice_talking(&self, id: u16) -> bool {
+            self.talkers.borrow().contains(&id)
+        }
+
+        fn voice_self_talking(&self) -> bool {
+            self.self_talking.get()
+        }
+
+        fn extra_tags(&self, _me_pos: [f32; 3], _cam: Cam, _now: u64, _theme: &Theme) -> Vec<TagView> {
+            self.extra_tags.borrow().clone()
         }
     }
 
@@ -1166,5 +1343,161 @@ mod tests {
         assert_eq!(s.ui.link, 4);
         assert!(s.link.runtime().lost_box(36000).is_none());
         assert!(s.link.runtime_mut().tick(37000, None).is_empty());
+    }
+
+    #[test]
+    fn hud_settings_sync_and_list_key_toggle_honours_menu_and_loadscreen() {
+        let mut config = RuntimeConfig::new("Ana");
+        config.tag_height = 2.25;
+        config.list_key_vk = i32::from(b'T');
+        let mut s = ClientShell::offline(
+            config,
+            Box::new(ApproxMetrics),
+            Box::new(MemoryClipboard::default()),
+        );
+        let mut env = TestEnv::new();
+        s.step(0, &mut env);
+        assert_eq!(s.ui.settings.tag_height, 2.25);
+        assert_eq!(s.ui.settings.list_key, "T");
+        assert_eq!(s.ui.settings.list_key_vk, i32::from(b'T'));
+        assert!(s.ui.list_shown);
+
+        assert!(s.handle_list_key(0x54, &env));
+        assert!(!s.ui.list_shown);
+        assert!(s.handle_list_key(0x54, &env));
+        assert!(s.ui.list_shown);
+        assert!(!s.handle_list_key(0x72, &env));
+        env.menu.set(true);
+        assert!(!s.handle_list_key(0x54, &env));
+        assert!(s.ui.list_shown);
+
+        env.menu.set(false);
+        env.loadscreen.set(true);
+        s.step(10, &mut env);
+        assert!(s.ui.loadscreen);
+        assert!(s.ui.pause_hud);
+        env.loadscreen.set(false);
+        env.menu.set(true);
+        s.step(20, &mut env);
+        assert!(!s.ui.loadscreen);
+        assert!(s.ui.pause_hud);
+        s.link.runtime_mut().config.pause_hide_hud = false;
+        s.step(30, &mut env);
+        assert!(!s.ui.pause_hud);
+        s.link.runtime_mut().config.pause_hide_hud = true;
+        env.menu.set(false);
+        s.step(40, &mut env);
+        assert!(!s.ui.pause_hud);
+
+        s.ui.settings.tag_height = -1.0;
+        s.ui.settings.validate();
+        assert_eq!(s.ui.settings.tag_height, 1.0);
+    }
+
+    #[test]
+    fn hud_refresh_collects_legacy_remotes_metadata_health_voice_and_tags() {
+        let mut s = shell();
+        let mut env = TestEnv::new();
+        let session = s.link.runtime().session();
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, session);
+        assert!(s.link.runtime_mut().on_datagram(&welcome, 5));
+        let entity = vimp_proto::Msg::Rel {
+            seq: 1,
+            item: vimp_proto::Item::Entity { net: 9, owner: 9, kind: vimp_proto::ENTITY_PLAYER, local: 0 },
+        }
+        .encode();
+        assert!(s.link.runtime_mut().on_datagram(&entity, 6));
+        let pose = vimp_proto::Pose {
+            pos: [0.0, 10.0, 0.0],
+            heading: 180.0,
+            vel: [1.0, 0.0, 0.0],
+            flags: 2,
+            rot: [0.0, 0.0],
+            spin: None,
+        };
+        let snapshot = vimp_proto::Msg::snapshot_with_ack(1, &[vimp_proto::Moved { net: 9, t: 5000, pose }], None);
+        assert!(s.link.runtime_mut().on_datagram(&snapshot, 7));
+        let rels = [
+            (2u32, vimp_proto::Item::Node {
+                net: 9,
+                node: vimp_proto::NODE_IDENTITY,
+                version: 1,
+                data: b"Ben".to_vec(),
+            }),
+            (3, vimp_proto::Item::Node {
+                net: 9,
+                node: vimp_proto::NODE_HEALTH,
+                version: 1,
+                data: vimp_proto::health(64, false),
+            }),
+            (4, vimp_proto::Item::Node {
+                net: 9,
+                node: vimp_proto::NODE_WEAPON,
+                version: 1,
+                data: vimp_proto::weapon(0x1234, true),
+            }),
+            (5, vimp_proto::Item::Node {
+                net: 9,
+                node: vimp_proto::NODE_TYPING,
+                version: 1,
+                data: vec![1],
+            }),
+            (6, vimp_proto::Item::Event {
+                net: 9,
+                t: 5000,
+                event: vimp_proto::EVENT_SHOOT,
+                data: Vec::new(),
+            }),
+        ];
+        for (seq, item) in rels {
+            let frame = vimp_proto::Msg::Rel { seq, item }.encode();
+            assert!(s.link.runtime_mut().on_datagram(&frame, 8));
+        }
+
+        *env.player.borrow_mut() = Some(PlayerState {
+            pos: [0.0, 0.0, 0.0],
+            heading_rad: 0.0,
+            alive: true,
+        });
+        *env.camera.borrow_mut() = Some(Cam::new([0.0, -5.0, 2.0], [0.0, 0.0, 0.0], 50.0));
+        env.health.set(Some(0x0000_003C));
+        env.voice.set(true);
+        env.talkers.borrow_mut().push(9);
+        env.self_talking.set(true);
+        env.extra_tags.borrow_mut().push(TagView { name: "Drop".into(), ..TagView::default() });
+        s.step(10, &mut env);
+        s.step(20, &mut env);
+        assert_eq!(s.link.runtime().sent_health(), Some(60));
+        assert_eq!(s.ui.sent_health, Some(60));
+        assert_eq!(s.ui.max_health, 100);
+        assert_eq!(s.link.runtime().max_health(), 100);
+        assert!(s.hud.me_valid);
+        assert_eq!(s.hud.me_pos, [0.0, 0.0, 0.0]);
+        assert!(s.hud.me_talking);
+        assert_eq!(s.hud.extra_tags.len(), 1);
+        assert_eq!(s.hud.remotes.len(), 1);
+        let remote = &s.hud.remotes[0];
+        assert_eq!(remote.id, 9);
+        assert_eq!(remote.name, "Ben");
+        assert_eq!(remote.kind, vimp_proto::ENTITY_PLAYER);
+        assert!(remote.spawned);
+        assert_eq!(remote.pos, [0.0, 10.0, 0.0]);
+        assert!(remote.have_health && !remote.dead);
+        assert_eq!(remote.health, 64);
+        assert_eq!((remote.aiming, remote.weapon), (true, 0x1234));
+        assert_eq!(remote.last_shot_local_ms, 8);
+        assert!(remote.talking);
+        assert!(remote.typing);
+        assert_eq!(s.hud.rows.len(), 1);
+        assert_eq!(s.hud.rows[0].id, 9);
+        assert_eq!(s.hud.rows[0].name, "Ben");
+        assert!(s.hud.rows[0].near);
+        assert!((s.hud.rows[0].dist - 10.0).abs() < 1e-4);
+
+        s.step(12_500, &mut env);
+        assert!(!s.hud.remotes[0].typing);
+        env.health.set(None);
+        s.step(12_600, &mut env);
+        assert_eq!(s.link.runtime().sent_health(), Some(60));
     }
 }

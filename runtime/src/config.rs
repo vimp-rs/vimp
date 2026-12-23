@@ -175,18 +175,63 @@ fn atoi(text: &str) -> i32 {
     (sign * value).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
+fn atof(text: &str) -> f64 {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        i += 1;
+    }
+    let mut digits = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        digits = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            digits = true;
+            i += 1;
+        }
+    }
+    if digits && i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mark = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            i = mark;
+        }
+    }
+    if !digits {
+        return 0.0;
+    }
+    text[start..i].parse::<f64>().unwrap_or(0.0)
+}
+
 fn ini_seconds(ini: Option<&Ini>, key: &str, default: &str, lo: i32, hi: i32) -> u64 {
     let raw = option_value(ini, key).unwrap_or_else(|| default.to_string());
     atoi(&raw).clamp(lo, hi) as u64 * 1000
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClientOptions {
     pub server: String,
     pub name: String,
     pub password: String,
     pub conn_lost_after_ms: u64,
     pub conn_lost_countdown_ms: u64,
+    pub tag_height: f32,
+    pub pause_hide_hud: bool,
+    pub players_key: String,
 }
 
 impl Default for ClientOptions {
@@ -197,6 +242,9 @@ impl Default for ClientOptions {
             password: String::new(),
             conn_lost_after_ms: 3000,
             conn_lost_countdown_ms: 15000,
+            tag_height: 1.0,
+            pause_hide_hud: true,
+            players_key: "F3".to_string(),
         }
     }
 }
@@ -220,12 +268,30 @@ impl ClientOptions {
         let password = option_value(ini, "password").unwrap_or_default();
         let conn_lost_after_ms = ini_seconds(ini, "conn_lost_after", "3", 0, 60);
         let conn_lost_countdown_ms = ini_seconds(ini, "conn_lost_countdown", "15", 1, 300);
+        let tag_height = option_value(ini, "tag_height")
+            .map(|raw| atof(&raw) as f32)
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(1.0);
+        let pause_hide_hud = option_value(ini, "pause_hide_hud").map(|raw| raw != "0").unwrap_or(true);
+        let players_key = option_value(ini, "players_key").unwrap_or_else(|| "F3".to_string());
         ClientOptions {
             server,
             name,
             password,
             conn_lost_after_ms,
             conn_lost_countdown_ms,
+            tag_height,
+            pause_hide_hud,
+            players_key,
+        }
+    }
+
+    pub fn list_key_vk(&self) -> i32 {
+        let vk = vimp_ui::key_by_name(&self.players_key);
+        if vk != 0 {
+            vk
+        } else {
+            0x72
         }
     }
 
@@ -234,6 +300,9 @@ impl ClientOptions {
         config.client.password = self.password.clone();
         config.conn_lost_after_ms = self.conn_lost_after_ms;
         config.conn_lost_countdown_ms = self.conn_lost_countdown_ms;
+        config.tag_height = self.tag_height;
+        config.pause_hide_hud = self.pause_hide_hud;
+        config.list_key_vk = self.list_key_vk();
         config
     }
 }
@@ -319,5 +388,37 @@ mod tests {
         let defaults = ClientOptions::from_ini(None);
         assert_eq!(defaults.conn_lost_after_ms, 3000);
         assert_eq!(defaults.conn_lost_countdown_ms, 15000);
+    }
+
+    #[test]
+    fn hud_ini_options_parse_tag_height_pause_hide_and_players_key() {
+        let ini = Ini::parse("[vimp]\ntag_height=1.8\npause_hide_hud=0\nplayers_key=t\n");
+        let opts = ClientOptions::from_ini(Some(&ini));
+        assert!((opts.tag_height - 1.8).abs() < 1e-6);
+        assert!(!opts.pause_hide_hud);
+        assert_eq!(opts.players_key, "t");
+        assert_eq!(opts.list_key_vk(), i32::from(b'T'));
+        let config = opts.runtime_config();
+        assert!((config.tag_height - 1.8).abs() < 1e-6);
+        assert!(!config.pause_hide_hud);
+        assert_eq!(config.list_key_vk, i32::from(b'T'));
+
+        let bad_key = Ini::parse("[vimp]\nplayers_key=ctrl\n");
+        let opts = ClientOptions::from_ini(Some(&bad_key));
+        assert_eq!(opts.list_key_vk(), 0x72);
+
+        let broken_height = Ini::parse("[vimp]\ntag_height=-2\n");
+        assert_eq!(ClientOptions::from_ini(Some(&broken_height)).tag_height, 1.0);
+        let trailing = Ini::parse("[vimp]\ntag_height=2.5m\npause_hide_hud=yes\nplayers_key=enter\n");
+        let opts = ClientOptions::from_ini(Some(&trailing));
+        assert!((opts.tag_height - 2.5).abs() < 1e-6);
+        assert!(opts.pause_hide_hud);
+        assert_eq!(opts.list_key_vk(), 0x0D);
+
+        let defaults = ClientOptions::from_ini(None);
+        assert_eq!(defaults.tag_height, 1.0);
+        assert!(defaults.pause_hide_hud);
+        assert_eq!(defaults.list_key_vk(), 0x72);
+        assert_eq!(vimp_ui::key_ini_name(defaults.runtime_config().list_key_vk), "F3");
     }
 }

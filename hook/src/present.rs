@@ -7,7 +7,10 @@ use vimp_present::{
 };
 use vimp_client::{resmon, Part};
 use vimp_ui::metrics::Metrics;
-use vimp_ui::{BadgeView, DrawList, LostView, ResmonTable, ResmonView, Theme, Viewport};
+use vimp_ui::{
+    player_list_rows, tag_order, tag_view, BadgeView, DrawList, ListInput, LostView, ResmonTable, ResmonView, TagInput,
+    Theme, Viewport,
+};
 
 use crate::client::ClientShell;
 use crate::input::KeyEdge;
@@ -266,6 +269,30 @@ pub fn compose_client_scene(
     };
     let resmon_on = runtime.resmon().on;
     let in_server = runtime.player_id().is_some();
+    let list_output = if in_server
+        && !client.ui.pause_hud
+        && client.ui.list_shown
+        && !server_ui.is_off(Part::Players)
+    {
+        let input = ListInput {
+            rows: &client.hud.rows,
+            remotes: &client.hud.remotes,
+            now,
+            me_valid: client.hud.me_valid,
+            my_id: runtime.player_id().map(i32::from).unwrap_or(-1),
+            me_name: &runtime.config.client.name,
+            me_talking: client.hud.me_talking,
+            sent_health: runtime.sent_health(),
+            max_health: client.ui.max_health,
+            roster_on: runtime.roster_on(),
+            roster_len: runtime.roster().len(),
+            list_key_vk: client.ui.settings.list_key_vk,
+            theme: &client.ui.theme,
+        };
+        Some(player_list_rows(&input))
+    } else {
+        None
+    };
     let resmon_view = if resmon_on {
         let resmon_state = runtime.resmon();
         let local_empty = resmon::local_empty(local_running);
@@ -289,10 +316,44 @@ pub fn compose_client_scene(
         None
     };
     let ui = &mut client.ui;
-    if let Some(chat_view) = &chat_view {
-        ui.draw_chat(&mut hud, chat_view);
+    let frame = &client.hud;
+    if frame.me_valid && !ui.pause_hud {
+        for extra in &frame.extra_tags {
+            ui.draw_tag(&mut hud, extra);
+        }
+        if !server_ui.is_off(Part::Tags) {
+            let order = tag_order(&frame.remotes, frame.me_pos);
+            for id in order {
+                let Some(remote) = frame.remotes.iter().find(|r| r.id == id) else {
+                    continue;
+                };
+                let input = TagInput {
+                    now,
+                    me_pos: frame.me_pos,
+                    cam: frame.cam,
+                    projection: frame.projection,
+                    tag_range: ui.settings.tag_range,
+                    tag_height: ui.settings.tag_height,
+                    max_health: ui.max_health,
+                    theme: &ui.theme,
+                };
+                if let Some(view) = tag_view(remote, &input) {
+                    ui.draw_tag(&mut hud, &view);
+                }
+            }
+        }
     }
-    ui.draw_notices(&mut hud);
+    if !ui.pause_hud {
+        if let Some(out) = &list_output {
+            ui.draw_player_list(&mut hud, &out.rows, out.more, "PLAYERS", &out.summary);
+        }
+        ui.draw_notices(&mut hud);
+    }
+    if let Some(chat_view) = &chat_view {
+        if !ui.pause_hud {
+            ui.draw_chat(&mut hud, chat_view);
+        }
+    }
     if client.host.settings.fps {
         ui.draw_fps(&mut hud, fps);
     }
@@ -303,9 +364,13 @@ pub fn compose_client_scene(
         ui.draw_lost_box(&mut hud, lost);
     }
     if let Some(join) = &join_view {
-        ui.draw_join_screen(&mut hud, join);
-    } else if let Some(badge) = &badge_view {
-        ui.draw_badge(&mut hud, badge);
+        if !ui.loadscreen {
+            ui.draw_join_screen(&mut hud, join);
+        }
+    } else if !ui.loadscreen && (!ui.pause_hud || ui.link != 1) {
+        if let Some(badge) = &badge_view {
+            ui.draw_badge(&mut hud, badge);
+        }
     }
     scene.extend_draw_list(&hud);
     if client.console.is_open() {
@@ -452,13 +517,26 @@ pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], lo
 
 fn hud_visible(client: &ClientShell, now: u64) -> bool {
     let runtime = client.link.runtime();
-    let badge_visible = client.ui.link != 5 && !runtime.server_ui().is_off(Part::Badge);
+    let server_ui = runtime.server_ui();
+    let badge_visible = client.ui.link != 5 && !server_ui.is_off(Part::Badge);
+    let list_visible = runtime.player_id().is_some()
+        && !client.ui.pause_hud
+        && client.ui.list_shown
+        && !server_ui.is_off(Part::Players);
+    let tags_visible = client.hud.me_valid
+        && !client.ui.pause_hud
+        && (!client.hud.extra_tags.is_empty()
+            || (!server_ui.is_off(Part::Tags)
+                && !client.hud.remotes.is_empty()
+                && !tag_order(&client.hud.remotes, client.hud.me_pos).is_empty()));
     client.console.is_open()
         || client.chat.typing
         || client.host.settings.fps
         || runtime.resmon().on
         || !client.ui.chat.is_empty()
         || !client.ui.notices.is_empty()
+        || list_visible
+        || tags_visible
         || client.join_open()
         || runtime.lost_box(now).is_some()
         || badge_visible
@@ -984,6 +1062,124 @@ mod tests {
             assert!(texts.contains(&expected), "missing {expected:?} in {texts:?}");
         }
         assert!(!texts.iter().any(|t| t.starts_with("Refused:")), "{texts:?}");
+    }
+
+    #[test]
+    fn client_scene_draws_list_tags_and_gates_on_server_ui_and_pause() {
+        use crate::client::HudFrame;
+        use vimp_ui::{Cam, HudRemote, ListRow, Projection, TagView};
+
+        let viewport = Viewport::new(1920, 1080, 1.0);
+        let mut client = ClientShell::offline(
+            RuntimeConfig::new("Ana"),
+            Box::new(ApproxMetrics),
+            Box::new(MemoryClipboard::default()),
+        );
+        client.server = "Vice Beach".into();
+        let session = client.link.runtime().session();
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, session);
+        assert!(client.link.runtime_mut().on_datagram(&welcome, 100));
+        client.link.runtime_mut().set_sent_health(Some(0x0000_0032));
+        client.ui.set_link(1);
+        client.ui.now = 1000;
+        let remote = HudRemote {
+            id: 9,
+            name: "Ben".into(),
+            kind: vimp_proto::ENTITY_PLAYER,
+            spawned: true,
+            pos: [0.0, 10.0, 0.0],
+            have_health: true,
+            health: 80,
+            weapon: 0x99,
+            ..HudRemote::default()
+        };
+        client.hud = HudFrame {
+            me_valid: true,
+            me_pos: [0.0; 3],
+            cam: Cam::default(),
+            projection: Projection::default(),
+            me_talking: false,
+            remotes: vec![remote],
+            rows: vec![ListRow { id: 9, name: "Ben".into(), dist: 10.0, near: true }],
+            extra_tags: vec![TagView { name: "AK".into(), ..TagView::default() }],
+        };
+        let can_see = |scene: &vimp_present::Scene, needle: &str| scene_texts(scene).iter().any(|t| t.contains(needle));
+
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 1000);
+        let texts = scene_texts(&scene);
+        for expected in ["PLAYERS", "Ben", "1 NEAR", "F3", "ARMED", "AK", "Vice Beach"] {
+            assert!(texts.iter().any(|t| t == &expected || t.contains(expected)), "missing {expected:?} in {texts:?}");
+        }
+        assert!(texts.iter().any(|t| t.contains("10 m")), "{texts:?}");
+        assert!(texts.contains(&"Ana"), "{texts:?}");
+        assert!(hud_visible(&client, 1000));
+
+        let players_off = vimp_proto::Msg::Rel {
+            seq: 1,
+            item: vimp_proto::Item::Blob {
+                kind: vimp_proto::blob::KIND_CONVAR,
+                more: false,
+                data: vimp_proto::blob::convar("vimp_ui_players", "off"),
+            },
+        }
+        .encode();
+        assert!(client.link.runtime_mut().on_datagram(&players_off, 101));
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 1001);
+        assert!(!can_see(&scene, "PLAYERS"), "{:?}", scene_texts(&scene));
+        assert!(can_see(&scene, "ARMED"));
+        assert!(can_see(&scene, "AK"));
+
+        let tags_off = vimp_proto::Msg::Rel {
+            seq: 2,
+            item: vimp_proto::Item::Blob {
+                kind: vimp_proto::blob::KIND_CONVAR,
+                more: false,
+                data: vimp_proto::blob::convar("vimp_ui_tags", "off"),
+            },
+        }
+        .encode();
+        assert!(client.link.runtime_mut().on_datagram(&tags_off, 102));
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 1002);
+        assert!(!can_see(&scene, "ARMED"), "{:?}", scene_texts(&scene));
+        assert!(!scene_texts(&scene).contains(&"Ben"), "{:?}", scene_texts(&scene));
+        assert!(can_see(&scene, "AK"));
+
+        let ui_on = vimp_proto::Msg::Rel {
+            seq: 3,
+            item: vimp_proto::Item::Blob {
+                kind: vimp_proto::blob::KIND_CONVAR,
+                more: false,
+                data: vimp_proto::blob::convar("vimp_ui_players", "on"),
+            },
+        }
+        .encode();
+        assert!(client.link.runtime_mut().on_datagram(&ui_on, 103));
+        let ui_tags_on = vimp_proto::Msg::Rel {
+            seq: 4,
+            item: vimp_proto::Item::Blob {
+                kind: vimp_proto::blob::KIND_CONVAR,
+                more: false,
+                data: vimp_proto::blob::convar("vimp_ui_tags", "on"),
+            },
+        }
+        .encode();
+        assert!(client.link.runtime_mut().on_datagram(&ui_tags_on, 104));
+        client.ui.list_shown = false;
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 1004);
+        let texts = scene_texts(&scene);
+        assert!(!texts.iter().any(|t| t.contains("PLAYERS")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("ARMED")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("AK")), "{texts:?}");
+
+        client.ui.list_shown = true;
+        client.ui.pause_hud = true;
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 1005);
+        assert!(scene.is_empty(), "{:?}", scene_texts(&scene));
+        client.ui.pause_hud = false;
+        client.ui.loadscreen = true;
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 1006);
+        assert!(!can_see(&scene, "Vice Beach"), "{:?}", scene_texts(&scene));
+        assert!(can_see(&scene, "ARMED"));
     }
 
     #[test]

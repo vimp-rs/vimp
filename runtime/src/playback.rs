@@ -27,18 +27,19 @@ impl Default for PoseTimeline {
 }
 
 impl PoseTimeline {
-    pub fn push(&mut self, t: u32, pose: Pose) {
+    pub fn push(&mut self, t: u32, pose: Pose) -> bool {
         let i = self.samples.partition_point(|(s, _)| tdiff(*s, t) < 0);
         if self.samples.get(i).is_some_and(|(s, _)| *s == t) {
-            return;
+            return false;
         }
         if i == 0 && self.samples.len() >= self.cap {
-            return;
+            return false;
         }
         self.samples.insert(i, (t, pose));
         while self.samples.len() > self.cap {
             self.samples.pop_front();
         }
+        true
     }
 
     pub fn keep(&mut self, n: usize) {
@@ -58,6 +59,10 @@ impl PoseTimeline {
 
     pub fn last_t(&self) -> Option<u32> {
         self.samples.back().map(|(t, _)| *t)
+    }
+
+    pub fn last(&self) -> Option<Pose> {
+        self.samples.back().map(|(_, pose)| *pose)
     }
 
     pub fn nth(&self, i: usize) -> Option<(u32, Pose)> {

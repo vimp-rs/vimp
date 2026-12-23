@@ -12,7 +12,9 @@ use crate::widgets::{
 #[derive(Clone, Debug)]
 pub struct UiSettings {
     pub list_key: String,
+    pub list_key_vk: i32,
     pub tag_range: f32,
+    pub tag_height: f32,
     pub scale: f32,
     pub chat_lines: i32,
     pub chat_lines_typing: i32,
@@ -20,7 +22,15 @@ pub struct UiSettings {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        UiSettings { list_key: "F3".to_string(), tag_range: 150.0, scale: 1.0, chat_lines: 7, chat_lines_typing: 12 }
+        UiSettings {
+            list_key: "F3".to_string(),
+            list_key_vk: 0x72,
+            tag_range: 150.0,
+            tag_height: 1.0,
+            scale: 1.0,
+            chat_lines: 7,
+            chat_lines_typing: 12,
+        }
     }
 }
 
@@ -31,6 +41,12 @@ impl UiSettings {
         }
         if self.tag_range <= 0.0 || !self.tag_range.is_finite() {
             self.tag_range = 150.0;
+        }
+        if self.tag_height <= 0.0 || !self.tag_height.is_finite() {
+            self.tag_height = 1.0;
+        }
+        if self.list_key_vk < 1 || self.list_key_vk > 255 {
+            self.list_key_vk = 0x72;
         }
         if self.chat_lines < 1 {
             self.chat_lines = 1;
@@ -48,6 +64,9 @@ pub struct UiState {
     pub now: u64,
     pub list_shown: bool,
     pub max_health: i32,
+    pub sent_health: Option<i32>,
+    pub pause_hud: bool,
+    pub loadscreen: bool,
     pub roster: BTreeMap<u16, String>,
     pub roster_on: bool,
     pub link: i32,
@@ -68,6 +87,9 @@ impl Default for UiState {
             now: 0,
             list_shown: true,
             max_health: 100,
+            sent_health: None,
+            pause_hud: false,
+            loadscreen: false,
             roster: BTreeMap::new(),
             roster_on: false,
             link: 0,
@@ -176,7 +198,11 @@ impl UiState {
     }
 
     pub fn roster_summary(&self, ids: &[u16], in_range: &[u16], _more: usize) -> String {
-        format!("{} in server · {} near", ids.len(), in_range.len())
+        crate::hud::roster_summary(self.roster_on, ids.len(), in_range.len())
+    }
+
+    pub fn toggle_player_list(&mut self) {
+        self.list_shown = !self.list_shown;
     }
 
     fn painter<'a>(&'a self, list: &'a mut DrawList) -> Painter<'a> {
@@ -197,7 +223,10 @@ impl UiState {
         title: &str,
         summary: &str,
     ) {
-        let key = if self.list_shown { self.settings.list_key.as_str() } else { "" };
+        if !self.list_shown {
+            return;
+        }
+        let key = self.settings.list_key.as_str();
         let mut p = self.painter(list);
         player_list(&mut p, rows, more, title, summary, key);
     }

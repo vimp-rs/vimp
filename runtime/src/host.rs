@@ -343,6 +343,48 @@ pub trait HostEnv {
     fn nui_devtools(&mut self) -> bool {
         false
     }
+
+    fn local_health(&self) -> Option<i32> {
+        None
+    }
+
+    fn camera(&self) -> Option<vimp_ui::Cam> {
+        None
+    }
+
+    fn projection(&self) -> vimp_ui::Projection {
+        vimp_ui::Projection::default()
+    }
+
+    fn menu_open(&self) -> bool {
+        false
+    }
+
+    fn loadscreen(&self) -> bool {
+        false
+    }
+
+    fn voice_on(&self) -> bool {
+        false
+    }
+
+    fn voice_talking(&self, _id: u16) -> bool {
+        false
+    }
+
+    fn voice_self_talking(&self) -> bool {
+        false
+    }
+
+    fn extra_tags(
+        &self,
+        _me_pos: [f32; 3],
+        _cam: vimp_ui::Cam,
+        _now: u64,
+        _theme: &vimp_ui::Theme,
+    ) -> Vec<vimp_ui::TagView> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Default)]
