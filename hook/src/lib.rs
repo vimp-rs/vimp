@@ -11,6 +11,8 @@ pub mod overlay;
 pub mod pattern;
 pub mod pe;
 pub mod pause;
+#[cfg(windows)]
+pub mod pads;
 pub mod plugin;
 pub mod providers;
 #[cfg(windows)]

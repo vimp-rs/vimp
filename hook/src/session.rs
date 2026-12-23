@@ -732,6 +732,9 @@ fn tick_guarded(info: TickInfo) {
                 client.console.output(&line);
             }
         }
+        if let Some(line) = crate::pads::minute_report(now) {
+            crate::logf!("{line}");
+        }
         for edge in &edges {
             if edge.down {
                 client.handle_list_key(edge.vk, &env);
@@ -1056,6 +1059,17 @@ fn start_inner() {
     );
     *app().hook_dir.write().unwrap() = hook_dir.clone();
     let options = ClientOptions::load(Some(&hook_dir.join("vimp.ini")));
+    {
+        let mut choice = crate::pads::ALL;
+        if crate::pads::parse(&options.pad, &mut choice) {
+            crate::logf!("pads: {}", crate::pads::install_current(choice));
+        } else {
+            crate::logf!(
+                "pads: off: pad={} is not all, none or 1 to 4: every controller, nothing changed",
+                options.pad
+            );
+        }
+    }
     let runtime_config = options.runtime_config();
     let shell = match ClientShell::open(
         &options.server,

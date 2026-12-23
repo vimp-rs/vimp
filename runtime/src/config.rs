@@ -235,6 +235,7 @@ pub struct ClientOptions {
     pub pause_world_runs: bool,
     pub pause_block: bool,
     pub players_key: String,
+    pub pad: String,
     pub voice: bool,
     pub voice_key: String,
     pub voice_mode: String,
@@ -260,6 +261,7 @@ impl Default for ClientOptions {
             pause_world_runs: true,
             pause_block: true,
             players_key: "F3".to_string(),
+            pad: String::new(),
             voice: true,
             voice_key: "N".to_string(),
             voice_mode: "ptt".to_string(),
@@ -301,6 +303,7 @@ impl ClientOptions {
         let pause_world_runs = option_value(ini, "pause_world_runs").map(|raw| raw != "0").unwrap_or(true);
         let pause_block = option_value(ini, "pause_block").map(|raw| raw != "0").unwrap_or(true);
         let players_key = option_value(ini, "players_key").unwrap_or_else(|| "F3".to_string());
+        let pad = option_value(ini, "pad").unwrap_or_default();
         let voice = option_value(ini, "voice").map(|raw| raw != "0").unwrap_or(true);
         let voice_key = option_value(ini, "voice_key").unwrap_or_else(|| "N".to_string());
         let voice_mode = option_value(ini, "voice_mode").unwrap_or_else(|| "ptt".to_string());
@@ -322,6 +325,7 @@ impl ClientOptions {
             pause_world_runs,
             pause_block,
             players_key,
+            pad,
             voice,
             voice_key,
             voice_mode,
@@ -558,5 +562,15 @@ mod tests {
         let config = ClientOptions::from_ini(Some(&bad)).runtime_config();
         assert_eq!(config.voice_key_vk, 0x4E);
         assert_eq!(config.voice_mode, crate::voice::Mode::Ptt);
+    }
+
+    #[test]
+    fn pad_option_defaults_empty_and_reads_ini() {
+        let defaults = ClientOptions::from_ini(None);
+        assert_eq!(defaults.pad, "");
+        let ini = Ini::parse("[vimp]\npad=2\n");
+        assert_eq!(ClientOptions::from_ini(Some(&ini)).pad, "2");
+        let ini = Ini::parse("[vimp]\npad=none\n");
+        assert_eq!(ClientOptions::from_ini(Some(&ini)).pad, "none");
     }
 }
