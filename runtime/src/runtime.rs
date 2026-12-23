@@ -1,6 +1,13 @@
-use vimp_net::{ClientConfig, ClientCore, Phase};
-use vimp_proto::Pose;
+use std::collections::BTreeMap;
 
+use vimp_net::{ClientConfig, ClientCore, Phase, SendError};
+use vimp_proto::{blob, Item, Pose};
+use vimp_wire::FEATURE_GAMEPLAY_V3;
+
+use crate::chatcmd::{self, ServerChat};
+use crate::resmon::ResmonState;
+use crate::roster;
+use crate::serverui::{self, Off};
 use crate::world::{RemotePose, RemoteWorld};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +30,12 @@ pub enum RuntimeEvent {
     Refused { reason: String, detail: Option<String> },
     Closed,
     RemotesExpired(Vec<u16>),
+    Chat { from: u16, name: String, line: String },
+    RosterUpdated { players: usize, first: bool },
+    RosterUnreadable { bytes: usize },
+    ServerUiChanged { off: Off },
+    ResmonAnswer { status: u8 },
+    ResmonUnreadable { bytes: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -48,8 +61,16 @@ pub struct ClientRuntime {
     pub config: RuntimeConfig,
     net: ClientCore,
     world: RemoteWorld,
+    blob_asm: blob::Asm,
+    roster: BTreeMap<u16, String>,
+    roster_on: bool,
+    convars: BTreeMap<String, String>,
+    server_ui: Off,
+    server_chat: ServerChat,
+    resmon: ResmonState,
     last_move_at: Option<u64>,
     last_state: ConnectionState,
+    last_player: Option<u16>,
     events: Vec<RuntimeEvent>,
     moves_sent: u64,
 }
@@ -88,7 +109,23 @@ impl ClientRuntime {
         let net = ClientCore::new(config.client.clone());
         let world = RemoteWorld::new(config.remote_timeout_ms);
         let last_state = state_of(&net);
-        ClientRuntime { config, net, world, last_move_at: None, last_state, events: Vec::new(), moves_sent: 0 }
+        ClientRuntime {
+            config,
+            net,
+            world,
+            blob_asm: blob::Asm::default(),
+            roster: BTreeMap::new(),
+            roster_on: false,
+            convars: BTreeMap::new(),
+            server_ui: Off::default(),
+            server_chat: ServerChat::default(),
+            resmon: ResmonState::default(),
+            last_move_at: None,
+            last_state,
+            last_player: None,
+            events: Vec::new(),
+            moves_sent: 0,
+        }
     }
 
     pub fn net(&self) -> &ClientCore {
@@ -153,29 +190,180 @@ impl ClientRuntime {
         self.moves_sent
     }
 
+    pub fn roster(&self) -> &BTreeMap<u16, String> {
+        &self.roster
+    }
+
+    pub fn roster_on(&self) -> bool {
+        self.roster_on
+    }
+
+    pub fn convars(&self) -> &BTreeMap<String, String> {
+        &self.convars
+    }
+
+    pub fn convar(&self, name: &str) -> &str {
+        self.convars.get(name).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn server_ui(&self) -> &Off {
+        &self.server_ui
+    }
+
+    pub fn server_chat(&self) -> &ServerChat {
+        &self.server_chat
+    }
+
+    pub fn set_server_chat(&mut self, chat: ServerChat) {
+        self.server_chat = chat;
+    }
+
+    pub fn set_server_chat_json(&mut self, json: &str) {
+        self.server_chat = chatcmd::server_chat(json);
+    }
+
+    pub fn resmon(&self) -> &ResmonState {
+        &self.resmon
+    }
+
+    pub fn resmon_mut(&mut self) -> &mut ResmonState {
+        &mut self.resmon
+    }
+
+    pub fn send_blob(&mut self, kind: u8, body: &[u8]) -> Result<(), SendError> {
+        if let Some(v3) = self.net.v3_mut() {
+            if v3.closed {
+                return Err(SendError::NotConnected);
+            }
+            if v3.features() & FEATURE_GAMEPLAY_V3 == 0 {
+                return Err(SendError::Unsupported);
+            }
+            return v3.send_blob(kind, body).map_err(|_| SendError::Unsupported);
+        }
+        if let Some(legacy) = self.net.legacy_mut() {
+            if legacy.id.is_none() {
+                return Err(SendError::NotConnected);
+            }
+            legacy.send_blob(kind, body);
+            return Ok(());
+        }
+        Err(SendError::NotConnected)
+    }
+
+    pub fn send_chat(&mut self, line: &str) -> Result<(), SendError> {
+        self.send_blob(blob::KIND_CHAT, line.as_bytes())
+    }
+
     pub fn take_events(&mut self) -> Vec<RuntimeEvent> {
         std::mem::take(&mut self.events)
     }
 
+    fn on_connected(&mut self) {
+        self.blob_asm = blob::Asm::default();
+        self.roster.clear();
+        self.roster_on = false;
+        self.convars.clear();
+        self.server_ui = Off::default();
+        self.resmon.reset_server();
+        let _ = self.send_blob(blob::KIND_HELLO_CHAT, &[]);
+        let _ = self.send_blob(blob::KIND_HELLO_PLAYERS, &[]);
+    }
+
     fn sync_state(&mut self) {
         let state = state_of(&self.net);
-        if state == self.last_state {
+        let player = self.net.player_id();
+        if state == self.last_state && player == self.last_player {
             return;
         }
-        match &state {
-            ConnectionState::Connected(protocol) => {
-                self.events.push(RuntimeEvent::Connected {
-                    protocol: *protocol,
-                    player_id: self.net.player_id().unwrap_or(0),
-                });
+        let changed_state = state != self.last_state;
+        let connected = matches!(state, ConnectionState::Connected(_));
+        let was_connected = matches!(self.last_state, ConnectionState::Connected(_));
+        let player_changed = player != self.last_player;
+        if changed_state {
+            match &state {
+                ConnectionState::Connected(protocol) => {
+                    self.events.push(RuntimeEvent::Connected {
+                        protocol: *protocol,
+                        player_id: player.unwrap_or(0),
+                    });
+                }
+                ConnectionState::Refused { reason, detail } => {
+                    self.events.push(RuntimeEvent::Refused { reason: reason.clone(), detail: detail.clone() });
+                }
+                ConnectionState::Closed => self.events.push(RuntimeEvent::Closed),
+                ConnectionState::Probing => {}
             }
-            ConnectionState::Refused { reason, detail } => {
-                self.events.push(RuntimeEvent::Refused { reason: reason.clone(), detail: detail.clone() });
+        } else if connected {
+            if let ConnectionState::Connected(protocol) = state {
+                self.events.push(RuntimeEvent::Connected { protocol, player_id: player.unwrap_or(0) });
             }
-            ConnectionState::Closed => self.events.push(RuntimeEvent::Closed),
-            ConnectionState::Probing => {}
         }
         self.last_state = state;
+        self.last_player = player;
+        if connected && (!was_connected || changed_state || player_changed) {
+            self.on_connected();
+        }
+    }
+
+    fn handle_blob(&mut self, kind: u8, body: &[u8], now: u64) {
+        match kind {
+            blob::KIND_CHAT => {
+                if let Some((from, name, line)) = blob::read_chat(body) {
+                    self.events.push(RuntimeEvent::Chat { from, name, line });
+                }
+            }
+            blob::KIND_PLAYERS => {
+                let mut parsed = BTreeMap::new();
+                if roster::parse(body, &mut parsed) {
+                    let first = !self.roster_on;
+                    self.roster = parsed;
+                    self.roster_on = true;
+                    self.events.push(RuntimeEvent::RosterUpdated { players: self.roster.len(), first });
+                } else {
+                    self.events.push(RuntimeEvent::RosterUnreadable { bytes: body.len() });
+                }
+            }
+            blob::KIND_CONVAR => {
+                if let Some((name, value)) = blob::read_convar(body) {
+                    self.convars.insert(name, value);
+                    let off = {
+                        let convars = &self.convars;
+                        serverui::read(|name| convars.get(name).cloned().unwrap_or_default())
+                    };
+                    if off != self.server_ui {
+                        self.server_ui = off;
+                        self.events.push(RuntimeEvent::ServerUiChanged { off });
+                    }
+                }
+            }
+            blob::KIND_RESMON => {
+                if self.resmon.on_answer(body, now) {
+                    let status = self.resmon.srv_status.unwrap_or(0);
+                    self.events.push(RuntimeEvent::ResmonAnswer { status });
+                } else {
+                    self.events.push(RuntimeEvent::ResmonUnreadable { bytes: body.len() });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn drain_v3_blobs(&mut self, now: u64) {
+        let items = self.net.take_v3_items();
+        for item in items {
+            if let Item::Blob { kind, more, data } = item {
+                if let Some((kind, body)) = self.blob_asm.push(kind, more, &data) {
+                    self.handle_blob(kind, &body, now);
+                }
+            }
+        }
+    }
+
+    fn drain_legacy_blobs(&mut self, now: u64) {
+        let blobs = self.net.legacy_mut().map(|legacy| std::mem::take(&mut legacy.blobs)).unwrap_or_default();
+        for (kind, body) in blobs {
+            self.handle_blob(kind, &body, now);
+        }
     }
 
     pub fn tick(&mut self, now: u64, local_pose: Option<&Pose>) -> Vec<Vec<u8>> {
@@ -186,6 +374,9 @@ impl ClientRuntime {
                 self.last_move_at = Some(now);
                 self.moves_sent += 1;
             }
+        }
+        if self.net.player_id().is_some() && self.resmon.step(now) {
+            let _ = self.send_blob(blob::KIND_RESMON_ASK, &[]);
         }
         let out = self.net.tick(now);
         self.sync_state();
@@ -202,6 +393,11 @@ impl ClientRuntime {
             }
         }
         self.sync_state();
+        if self.net.is_v3() {
+            self.drain_v3_blobs(now);
+        } else if self.net.is_legacy() {
+            self.drain_legacy_blobs(now);
+        }
         true
     }
 

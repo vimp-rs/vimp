@@ -24,6 +24,7 @@ pub enum Phase {
 pub enum SendError {
     NotConnected,
     InvalidPose,
+    Unsupported,
 }
 
 #[derive(Debug, Clone)]
