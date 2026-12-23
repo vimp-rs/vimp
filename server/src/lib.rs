@@ -61,6 +61,11 @@ use vimp_proto::{
     DEFAULT_TICK_HZ, ENTITY_PED, ENTITY_PLAYER, ENTITY_VEHICLE, EVENT_SHOOT, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY,
     NODE_HEALTH, NODE_PLATE, NODE_VEHICLE, NODE_WEAPON, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
 };
+use vimp_wire::handshake::{encode_accept, server_inspect_hello, HelloKind};
+use vimp_wire::{
+    Ack as V3Ack, Bye as V3Bye, Frame as V3Frame, Info as V3Info, InfoReply as V3InfoReply, Kind as V3Kind, Move as V3Move,
+    Ping as V3Ping, Pong as V3Pong, SnapshotEntry as V3SnapshotEntry,
+};
 
 pub const TICK_HZ: u16 = DEFAULT_TICK_HZ;
 /// Long enough for a game that stalls while it loads or makes a ped (the client pings from its own thread).
@@ -407,8 +412,29 @@ impl LastSeen {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireProtocol {
+    Legacy,
+    V3 { features: u32 },
+}
+
+impl WireProtocol {
+    fn from_features(features: Option<u32>) -> Self {
+        match features {
+            Some(features) => WireProtocol::V3 { features },
+            None => WireProtocol::Legacy,
+        }
+    }
+
+    fn is_v3(self) -> bool {
+        matches!(self, WireProtocol::V3 { .. })
+    }
+}
+
 struct Player {
     addr: SocketAddr,
+    /// Wire protocol chosen in HELLO. Legacy players keep the stock v2 protocol.
+    wire: WireProtocol,
     /// The version its HELLO said ("0.3.3-beta.2"); None: a client from before it said one.
     client_version: Option<String>,
     /// When it joined: a client of this server's version or newer owes a file report `integrity::REPORT_MS` later.
@@ -2105,11 +2131,172 @@ impl Core {
         }
     }
 
+    fn apply_move(&mut self, id: u16, net: u16, seq: u32, t: u32, pose: Pose, epoch: Option<u16>, now: u64) -> bool {
+        let Some(e) = self.entities.get_mut(&net) else { return false };
+        if e.owner != id {
+            return false;
+        }
+        // Only the owner's flood counts against the entity (not one aimed at someone else's).
+        if !self.flood.mov(id, net, now) {
+            return false;
+        }
+        // From an earlier time this player had it (an older client sends no epoch: its MOVE stands).
+        if epoch.is_some_and(|ep| ep != e.epoch) {
+            return false;
+        }
+        // Late or repeated datagrams are older than what we hold.
+        if e.seq_known && seq.wrapping_sub(e.seq) as i32 <= 0 {
+            return false;
+        }
+        let first = e.pose.is_none() && net == id;
+        let reported = e.handed_at.take().is_some();
+        e.seq = seq;
+        e.seq_known = true;
+        let instant = self.cfg.relay_instant;
+        // The pose it replaces was not in a snapshot yet when it came after the last tick: kept for the next
+        // (relay_instant: it already went on as it came).
+        if let Some(prev) = e.pose.filter(|_| e.fresh_since_tick && !e.relayed) {
+            e.fresh.push(prev);
+            if e.fresh.len() > FRESH_KEPT {
+                e.fresh.remove(0);
+            }
+        }
+        e.fresh_since_tick = true;
+        e.relayed = instant;
+        e.pose = Some((t, pose));
+        e.last_pose_at = Some(now);
+        let kind = e.kind;
+
+        if reported {
+            let what = if e.kind == ENTITY_PED { "npc" } else { "vehicle" };
+            e.skipped.clear();
+            let name = self.players[&id].name.clone();
+            self.log.push(format!("{what} {net}: {name} (id {id}) reports it"));
+        }
+        if first {
+            let name = self.players[&id].name.clone();
+            self.log.push(format!("{name} (id {id}) first pose {:.1} {:.1} {:.1}", pose.pos[0], pose.pos[1], pose.pos[2]));
+        }
+        if net == id && kind == ENTITY_PLAYER {
+            let max_speed = f64::from(self.cfg.move_max_speed);
+            let suspicious = self.players.get_mut(&id).and_then(|player| player.sample_move(now, pose.pos, max_speed));
+            if let Some((speed, from, to)) = suspicious {
+                let name = self.players[&id].name.clone();
+                self.log.push(format!(
+                    "suspicious movement: {name} (id {id}) {speed:.1} m/s from {:.1} {:.1} {:.1} to {:.1} {:.1} {:.1}",
+                    from[0], from[1], from[2], to[0], to[1], to[2]
+                ));
+                self.script_in.push(ScriptIn::MoveSuspicious { id, speed, from, to });
+            }
+        }
+        self.rec_pose(id, net, t, pose);
+        if instant {
+            // On to everyone who sees it (a player who does not yet gets it, with the entity, at the tick):
+            // at once with relay_batch_ms 0, else with the other poses of the next few ms.
+            let mut to = self.seers_of(net);
+            to.retain(|&i| i != id);
+            let batch = self.cfg.relay_batch_ms;
+            for i in to {
+                if self.players.get(&i).is_some_and(|p| p.wire.is_v3()) {
+                    continue;
+                }
+                // Distance rates: fewer of a far one's poses (a pose held back goes at no tick either: the
+                // entity counts as relayed). The receiver's playback measures each sender's interval itself.
+                if !self.rate_goes(i, net, kind, t, &pose) {
+                    continue;
+                }
+                let due = self.relay_last.get(&i).map_or(now, |&l| (l + batch).max(now));
+                let q = self.relay_out.entry(i).or_insert_with(|| (Vec::new(), due));
+                // Older poses of the same entity still waiting go too, oldest first (at most FRESH_KEPT of
+                // them, as a tick sends): poses that came bunched (a sender's hitch, a burst on its link) are
+                // each a point of its path. Keeping only the newest drew a straight line across the corner
+                // the others turned.
+                let waiting = q.0.iter().filter(|m| m.net == net).count();
+                if waiting > FRESH_KEPT {
+                    if let Some(i) = q.0.iter().position(|m| m.net == net) {
+                        q.0.remove(i);
+                    }
+                }
+                q.0.push(Moved { net, t, pose });
+                self.relay_due = Some(self.relay_due.map_or(q.1, |d| d.min(q.1)));
+            }
+            self.poll(now);
+        }
+        true
+    }
+
+    fn on_v3_datagram(&mut self, from: SocketAddr, b: &[u8], now: u64) {
+        let Some(id) = self.by_addr.get(&from).copied() else { return };
+        if !self.players.get(&id).is_some_and(|p| p.wire.is_v3()) {
+            return;
+        }
+        let Ok(frame) = V3Frame::parse(b) else { return };
+        match frame.kind {
+            V3Kind::Ping => {
+                let Ok(ping) = V3Ping::decode_frame(frame) else { return };
+                if let Some(p) = self.players.get_mut(&id) {
+                    p.last_seen.touch(now);
+                }
+                let mut out = Vec::with_capacity(20);
+                if (V3Pong { client_ms: ping.client_ms, server_ms: now }).encode(&mut out).is_ok() {
+                    self.out.push((from, out));
+                }
+            }
+            V3Kind::Move => {
+                let Ok(m) = V3Move::decode_frame(frame) else { return };
+                if let Some(p) = self.players.get_mut(&id) {
+                    p.last_seen.touch(now);
+                }
+                self.apply_move(id, m.net, m.seq, m.time, m.pose.to_legacy(), None, now);
+            }
+            V3Kind::Ack => {
+                if V3Ack::decode_frame(frame).is_err() {
+                    return;
+                }
+                if let Some(p) = self.players.get_mut(&id) {
+                    p.last_seen.touch(now);
+                }
+            }
+            V3Kind::Bye => {
+                if V3Bye::decode_frame(frame).is_err() {
+                    return;
+                }
+                self.drop_player(id, "left");
+            }
+            V3Kind::Info => {
+                let Ok(info) = V3Info::decode_frame(frame) else { return };
+                if let Some(p) = self.players.get_mut(&id) {
+                    p.last_seen.touch(now);
+                }
+                let mut end = self.cfg.name.len().min(128);
+                while !self.cfg.name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let reply = V3InfoReply {
+                    client_ms: info.client_ms,
+                    players: self.players.len().min(255) as u8,
+                    max_players: self.cfg.max.min(255) as u8,
+                    version: vimp_wire::PROTOCOL_VERSION,
+                    name: &self.cfg.name[..end],
+                };
+                let mut out = Vec::with_capacity(32);
+                if reply.encode(&mut out).is_ok() {
+                    self.out.push((from, out));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// `now`: the server's clock, in milliseconds (the shared clock).
     pub fn on_datagram(&mut self, from: SocketAddr, b: &[u8], now: u64) {
         self.now = now;
         self.poll(now);
         self.flood.set(self.cfg.flood);
+        if b.len() >= 2 && b[..2] == vimp_wire::MAGIC {
+            self.on_v3_datagram(from, b, now);
+            return;
+        }
         // The server list and freeroam ask what we are, outside any session.
         if let Some(t) = read_info_request(b) {
             let info = ServerInfo {
@@ -2142,10 +2329,25 @@ impl Core {
                 return;
             }
         }
+        let (b, v3_features) = match server_inspect_hello(b, vimp_wire::KNOWN_FEATURES) {
+            Some(hello) => {
+                let features = match hello.kind {
+                    HelloKind::V3(features) => Some(features),
+                    HelloKind::Legacy => None,
+                };
+                (hello.legacy_bytes, features)
+            }
+            None => (b, None),
+        };
         let Some(m) = Msg::decode(b) else { return };
         let key = Msg::hello_key(b);
         self.hello_pass = Msg::hello_discord_pass(b);
         let id = self.by_addr.get(&from).copied();
+        if id.is_some_and(|id| self.players.get(&id).is_some_and(|p| p.wire.is_v3()))
+            && !matches!(m, Msg::Hello { .. })
+        {
+            return;
+        }
         let mut late_hello = false;
         if let Some(p) = id.and_then(|id| self.players.get_mut(&id)) {
             if matches!(m, Msg::Hello { .. }) {
@@ -2229,7 +2431,7 @@ impl Core {
                         return;
                     }
                 }
-                self.join(from, name, key, Msg::hello_server_key(b), Msg::hello_session(b), replaced, now)
+                self.join(from, name, key, Msg::hello_server_key(b), Msg::hello_session(b), replaced, now, v3_features)
             }
             (Msg::Hello { .. }, Some(_)) if late_hello => {
                 self.log.push(format!("{from}: a late HELLO of an earlier start, ignored"));
@@ -2245,7 +2447,7 @@ impl Core {
                     replaced.drain(..replaced.len() - REPLACED_KEPT);
                 }
                 self.drop_player(id, RECONNECTED);
-                self.join(from, name, key, Msg::hello_server_key(b), Msg::hello_session(b), replaced, now);
+                self.join(from, name, key, Msg::hello_server_key(b), Msg::hello_session(b), replaced, now, v3_features);
             }
             // Our WELCOME was lost, or a repeated HELLO of this start came late: say it again.
             (Msg::Hello { .. }, Some(id)) => self.welcome(from, id, now),
@@ -2257,92 +2459,8 @@ impl Core {
             }
             (Msg::Move { net, seq, t, pose }, Some(id)) => {
                 let epoch = Msg::move_epoch(b);
-                let Some(e) = self.entities.get_mut(&net) else { return };
-                if e.owner != id {
+                if !self.apply_move(id, net, seq, t, pose, epoch, now) {
                     return;
-                }
-                // Only the owner's flood counts against the entity (not one aimed at someone else's).
-                if !self.flood.mov(id, net, now) {
-                    return;
-                }
-                // From an earlier time this player had it (an older client sends no epoch: its MOVE stands).
-                if epoch.is_some_and(|ep| ep != e.epoch) {
-                    return;
-                }
-                // Late or repeated datagrams are older than what we hold.
-                if e.seq_known && seq.wrapping_sub(e.seq) as i32 <= 0 {
-                    return;
-                }
-                let first = e.pose.is_none() && net == id;
-                let reported = e.handed_at.take().is_some();
-                e.seq = seq;
-                e.seq_known = true;
-                let instant = self.cfg.relay_instant;
-                // The pose it replaces was not in a snapshot yet when it came after the last tick: kept for the next
-                // (relay_instant: it already went on as it came).
-                if let Some(prev) = e.pose.filter(|_| e.fresh_since_tick && !e.relayed) {
-                    e.fresh.push(prev);
-                    if e.fresh.len() > FRESH_KEPT {
-                        e.fresh.remove(0);
-                    }
-                }
-                e.fresh_since_tick = true;
-                e.relayed = instant;
-                e.pose = Some((t, pose));
-                e.last_pose_at = Some(now);
-                let kind = e.kind;
-
-                if reported {
-                    let what = if e.kind == ENTITY_PED { "npc" } else { "vehicle" };
-                    e.skipped.clear();
-                    let name = self.players[&id].name.clone();
-                    self.log.push(format!("{what} {net}: {name} (id {id}) reports it"));
-                }
-                if first {
-                    let name = self.players[&id].name.clone();
-                    self.log.push(format!("{name} (id {id}) first pose {:.1} {:.1} {:.1}", pose.pos[0], pose.pos[1], pose.pos[2]));
-                }
-                if net == id && kind == ENTITY_PLAYER {
-                    let max_speed = f64::from(self.cfg.move_max_speed);
-                    let suspicious = self.players.get_mut(&id).and_then(|player| player.sample_move(now, pose.pos, max_speed));
-                    if let Some((speed, from, to)) = suspicious {
-                        let name = self.players[&id].name.clone();
-                        self.log.push(format!(
-                            "suspicious movement: {name} (id {id}) {speed:.1} m/s from {:.1} {:.1} {:.1} to {:.1} {:.1} {:.1}",
-                            from[0], from[1], from[2], to[0], to[1], to[2]
-                        ));
-                        self.script_in.push(ScriptIn::MoveSuspicious { id, speed, from, to });
-                    }
-                }
-                self.rec_pose(id, net, t, pose);
-                if instant {
-                    // On to everyone who sees it (a player who does not yet gets it, with the entity, at the tick):
-                    // at once with relay_batch_ms 0, else with the other poses of the next few ms.
-                    let mut to = self.seers_of(net);
-                    to.retain(|&i| i != id);
-                    let batch = self.cfg.relay_batch_ms;
-                    for i in to {
-                        // Distance rates: fewer of a far one's poses (a pose held back goes at no tick either: the
-                        // entity counts as relayed). The receiver's playback measures each sender's interval itself.
-                        if !self.rate_goes(i, net, kind, t, &pose) {
-                            continue;
-                        }
-                        let due = self.relay_last.get(&i).map_or(now, |&l| (l + batch).max(now));
-                        let q = self.relay_out.entry(i).or_insert_with(|| (Vec::new(), due));
-                        // Older poses of the same entity still waiting go too, oldest first (at most FRESH_KEPT of
-                        // them, as a tick sends): poses that came bunched (a sender's hitch, a burst on its link) are
-                        // each a point of its path. Keeping only the newest drew a straight line across the corner
-                        // the others turned.
-                        let waiting = q.0.iter().filter(|m| m.net == net).count();
-                        if waiting > FRESH_KEPT {
-                            if let Some(i) = q.0.iter().position(|m| m.net == net) {
-                                q.0.remove(i);
-                            }
-                        }
-                        q.0.push(Moved { net, t, pose });
-                        self.relay_due = Some(self.relay_due.map_or(q.1, |d| d.min(q.1)));
-                    }
-                    self.poll(now);
                 }
             }
             (Msg::Rel { seq, item }, Some(id)) => {
@@ -2481,6 +2599,9 @@ impl Core {
         for i in ready {
             let Some((mut moved, _)) = self.relay_out.remove(&i) else { continue };
             let Some(p) = self.players.get_mut(&i) else { continue };
+            if p.wire.is_v3() {
+                continue;
+            }
             self.relay_last.insert(i, now);
             // A resource can change buckets while a pose is waiting in the batch, before scope is rebuilt.
             moved.retain(|m| {
@@ -2518,6 +2639,9 @@ impl Core {
         let max_dgram = self.cfg.max_dgram_bytes.clamp(512, vimp_proto::SNAPSHOT_MAX_BYTES);
         let mut sends: Vec<(SocketAddr, u32, Vec<u8>)> = Vec::new();
         for (&i, p) in self.players.iter_mut() {
+            if p.wire.is_v3() {
+                continue;
+            }
             let tok = p.session_token;
             // Nothing queued and nothing due for this one (a comparison): skip it, but for the ack it owes the sender.
             if !p.tx.has_work(now) {
@@ -2640,7 +2764,17 @@ impl Core {
 
     /// WELCOME, repeating the session number of the player's HELLO (an older client sent none: none back).
     fn welcome(&mut self, to: SocketAddr, id: u16, now: u64) {
-        let (tick_hz, session) = (self.cfg.tick_hz, self.players.get(&id).and_then(|p| p.session));
+        let (tick_hz, session, wire) = match self.players.get(&id) {
+            Some(p) => (self.cfg.tick_hz, p.session, p.wire),
+            None => return,
+        };
+        if let (WireProtocol::V3 { features }, Some(session)) = (wire, session) {
+            let mut out = Vec::new();
+            if encode_accept(id, tick_hz, now, session, HelloKind::V3(features), &mut out).is_ok() {
+                self.out.push((to, out));
+            }
+            return;
+        }
         match session {
             Some(n) => self.out.push((to, Msg::welcome_with_session(id, tick_hz, now, n))),
             None => self.send(to, &Msg::Welcome { id, tick_hz, server_ms: now }),
@@ -2658,7 +2792,7 @@ impl Core {
 
     /// A new client's HELLO, past the password: refused, kept connecting, or in.
     #[allow(clippy::too_many_arguments)]
-    fn join(&mut self, from: SocketAddr, name: String, key: Option<String>, server_key: Option<String>, session: Option<u64>, replaced: Vec<u64>, now: u64) {
+    fn join(&mut self, from: SocketAddr, name: String, key: Option<String>, server_key: Option<String>, session: Option<u64>, replaced: Vec<u64>, now: u64, v3_features: Option<u32>) {
         let name = if name.trim().is_empty() { "player".to_string() } else { name.trim().to_string() };
         let Some(license) = self.license_of(from, &name, key, server_key) else { return };
         if self.refuse_banned(from, &name, license.as_deref()) {
@@ -2666,9 +2800,9 @@ impl Core {
         }
         // Not "server full" yet: a resource may keep a queue with deferrals.
         if self.ask {
-            return self.hold(from, name, license, session, replaced, now);
+            return self.hold(from, name, license, session, replaced, now, v3_features);
         }
-        self.enter(from, name, license, session, replaced, None, now);
+        self.enter(from, name, license, session, replaced, None, now, v3_features);
     }
 
     /// The license a joining game is known by (keys.rs): from its key as before, or from its per-server key when its
@@ -2710,7 +2844,7 @@ impl Core {
 
     /// The player is in (WELCOME), unless the server is full.
     #[allow(clippy::too_many_arguments)]
-    fn enter(&mut self, from: SocketAddr, name: String, license: Option<String>, session: Option<u64>, replaced: Vec<u64>, old: Option<u16>, now: u64) {
+    fn enter(&mut self, from: SocketAddr, name: String, license: Option<String>, session: Option<u64>, replaced: Vec<u64>, old: Option<u16>, now: u64, v3_features: Option<u32>) {
         // Coming back after a crash or a lost connection: the old session would linger until it times
         // out (TIMEOUT_MS), as a frozen copy that also takes a slot. FiveM drops it at once
         // ("Reconnecting"); so do we. Same install key AND same name, so two games on one PC (one
@@ -2748,6 +2882,7 @@ impl Core {
             id,
             Player {
                 addr: from,
+                wire: WireProtocol::from_features(v3_features),
                 client_version: self.client_versions.remove(&from),
                 joined_at: now,
                 integrity_hello: false,
@@ -5042,6 +5177,7 @@ impl Core {
             let watched = self.watched_pose(id);
             let my_bucket = self.players.get(&id).map(|p| p.bucket).unwrap_or(entities::DEFAULT_BUCKET);
             let p = self.players.get_mut(&id).unwrap();
+            let v3_player = p.wire.is_v3();
             if p.plates == PlateSync::Waiting && p.tx.bulk_waiting() == 0 {
                 p.hello_plates(id, &self.entities);
             }
@@ -5098,7 +5234,7 @@ impl Core {
                 sees.insert(net);
                 let dist_sq = near.unwrap_or(0.0);
                 // relay_instant: this tick's newest pose already reached the players who saw the entity.
-                let relayed = e.relayed && e.fresh_since_tick && p.sees.contains(&net);
+                let relayed = !v3_player && e.relayed && e.fresh_since_tick && p.sees.contains(&net);
                 // The poses that came since the last tick before the newest, oldest first (the receiver puts each in
                 // time order and ignores a repeat; an older client does the same); which go now is the priority
                 // accumulator's call, below.
@@ -5189,6 +5325,31 @@ impl Core {
             let use_quant = (p.net_caps & blob::NET_QUANT) != 0;
             let max_dgram = self.cfg.max_dgram_bytes.clamp(512, vimp_proto::SNAPSHOT_MAX_BYTES);
             let mut out: Vec<Vec<u8>> = Vec::new();
+            if v3_player {
+                p.tx = RelSend::default();
+                let entries: Vec<V3SnapshotEntry> = moved
+                    .iter()
+                    .map(|m| V3SnapshotEntry { net: m.net, time: m.t, pose: vimp_wire::Pose::from_legacy(&m.pose) })
+                    .collect();
+                let max_entries = vimp_wire::max_entries_per_datagram();
+                if entries.is_empty() {
+                    let mut buf = Vec::with_capacity(32);
+                    if vimp_wire::encode_snapshot(self.tick, 0, &[], &mut buf).is_ok() {
+                        out.push(buf);
+                    }
+                } else {
+                    for chunk in entries.chunks(max_entries) {
+                        let mut buf = Vec::with_capacity(32 + chunk.len() * vimp_wire::SNAPSHOT_ENTRY_BYTES);
+                        if vimp_wire::encode_snapshot(self.tick, 0, chunk, &mut buf).is_ok() {
+                            out.push(buf);
+                        }
+                    }
+                }
+                for d in out {
+                    self.out.push((addr, d));
+                }
+                continue;
+            }
             let mut ack_opt = (use_batch && p.rx.is_ack_due()).then(|| p.rx.ack_pair());
             if use_quant {
                 if ack_opt.is_some() {

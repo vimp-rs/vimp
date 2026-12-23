@@ -108,6 +108,8 @@ pub(crate) struct Pending {
     pub(crate) name: String,
     pub(crate) license: Option<String>,
     pub(crate) session: Option<u64>,
+    /// V3 wire features from its HELLO; None: stock legacy client.
+    pub(crate) v3_features: Option<u32>,
     /// The session numbers this address had before (see Player::replaced).
     pub(crate) replaced: Vec<u64>,
     started: u64,
@@ -155,7 +157,7 @@ impl Core {
 
     /// Keeps a new player waiting for the scripts. Past the limits its HELLO is not answered (it
     /// sends another in a second).
-    pub(crate) fn hold(&mut self, from: SocketAddr, name: String, license: Option<String>, session: Option<u64>, replaced: Vec<u64>, now: u64) {
+    pub(crate) fn hold(&mut self, from: SocketAddr, name: String, license: Option<String>, session: Option<u64>, replaced: Vec<u64>, now: u64, v3_features: Option<u32>) {
         let from_here = self.pending.values().filter(|p| p.addr.ip() == from.ip()).count();
         if self.pending.len() >= MAX_PENDING || from_here >= MAX_PENDING_PER_IP {
             return;
@@ -171,11 +173,14 @@ impl Core {
         self.script_in.push(ScriptIn::Connecting {
             id, name: name.clone(), endpoint: from.to_string(), license: license.clone(), discord_pass, last_seen: seen.clone(),
         });
-        self.pending.insert(id, Pending { addr: from, name, license, session, replaced, started: now, seen, message: String::new() });
+        self.pending.insert(id, Pending { addr: from, name, license, session, v3_features, replaced, started: now, seen, message: String::new() });
     }
 
     fn show_connecting(&mut self, id: u16) {
         let Some(p) = self.pending.get(&id) else { return };
+        if p.v3_features.is_some() {
+            return;
+        }
         if !p.message.is_empty() {
             self.out.push((p.addr, Msg::connecting(p.session.unwrap_or(0), &p.message)));
         }
@@ -195,7 +200,7 @@ impl Core {
                 let Some(p) = self.pending.remove(&id) else { return };
                 // A ban made while it waited counts too.
                 if !self.refuse_banned(p.addr, &p.name, p.license.as_deref()) {
-                    self.enter(p.addr, p.name, p.license, p.session, p.replaced, Some(id), self.now);
+                    self.enter(p.addr, p.name, p.license, p.session, p.replaced, Some(id), self.now, p.v3_features);
                 }
                 if !self.by_addr.contains_key(&p.addr) {
                     self.script_in.push(ScriptIn::ConnectingGone { id });
