@@ -2302,6 +2302,7 @@ dependencies = [
  "iced-x86",
  "vimp-client",
  "vimp-present",
+ "vimp-proto",
  "vimp-ui",
  "windows-sys 0.61.2",
 ]

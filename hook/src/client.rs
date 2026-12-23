@@ -1,9 +1,9 @@
 use vimp_client::{
-    ChatContext, ChatController, ChatEvent, ChatKey, ChatMods, ClientLink, Clipboard, Host, HostAction, HostEnv,
-    Part, Protocol, RuntimeConfig, RuntimeEvent, Tone,
+    ChatContext, ChatController, ChatEvent, ChatKey, ChatMods, ClientLink, Clipboard, ConnectionState, Host,
+    HostAction, HostEnv, JoinProgress, Part, Protocol, RuntimeConfig, RuntimeEvent, Tone,
 };
 use vimp_present::Console;
-use vimp_ui::{Metrics, Theme, UiState};
+use vimp_ui::{JoinScreenView, Metrics, Theme, UiState};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShellOutcome {
@@ -25,6 +25,13 @@ pub fn tone_colour(tone: Tone, theme: &Theme) -> u32 {
         Tone::Danger => theme.danger,
         Tone::Sun => theme.sun,
         Tone::Ok => theme.ok,
+    }
+}
+
+pub fn refusal_text(reason: &str, detail: Option<&str>) -> String {
+    match detail {
+        Some(text) if !text.is_empty() => text.to_string(),
+        _ => reason.to_string(),
     }
 }
 
@@ -80,6 +87,11 @@ pub struct ClientShell {
     pub ui: UiState,
     pub server: String,
     pub link_reason: String,
+    pub join_progress: JoinProgress,
+    pub world_ready: bool,
+    join_done: bool,
+    join_hide_after: u64,
+    join_open: bool,
     clipboard: Box<dyn Clipboard + Send>,
     pending_logs: Vec<String>,
     last_net_error: Option<String>,
@@ -130,6 +142,11 @@ impl ClientShell {
             ui: UiState::with_metrics(metrics),
             server: label,
             link_reason: String::new(),
+            join_progress: JoinProgress::default(),
+            world_ready: true,
+            join_done: false,
+            join_hide_after: 0,
+            join_open: false,
             clipboard,
             pending_logs: Vec::new(),
             last_net_error: None,
@@ -287,38 +304,61 @@ impl ClientShell {
                         self.console.warning("no NUI window running yet (join a server with a resource page first)");
                     }
                 }
+                RuntimeEvent::NetLostShown { after_s, countdown_s } => {
+                    self.pending_logs.push(format!(
+                        "net: nothing from the server for {after_s} s: the connection-lost box counts down {countdown_s} s"
+                    ));
+                }
+                RuntimeEvent::NetLostBack => {
+                    self.pending_logs.push("net: the server answers again: the connection-lost box goes".to_string());
+                }
+                RuntimeEvent::NetLostDropped { silent_s } => {
+                    self.pending_logs.push(format!(
+                        "net: the server sent nothing for {silent_s} s: disconnected (join again from the launcher)"
+                    ));
+                }
             }
         }
     }
 
-    fn link_status(&self) -> (i32, String) {
+    fn refusal(&self) -> Option<String> {
         match self.link.runtime().connection_state() {
-            vimp_client::ConnectionState::Connected(_) => (1, String::new()),
-            vimp_client::ConnectionState::Refused { reason, detail } => {
-                let mut text = reason;
-                if let Some(detail) = detail {
-                    if !detail.is_empty() {
-                        if !text.is_empty() {
-                            text.push_str(": ");
-                        }
-                        text.push_str(&detail);
-                    }
+            ConnectionState::Refused { reason, detail } => Some(refusal_text(&reason, detail.as_deref())),
+            _ => None,
+        }
+    }
+
+    fn link_status(&self, now: u64) -> (i32, String) {
+        let rt = self.link.runtime();
+        let state = rt.connection_state();
+        if let ConnectionState::Refused { reason, detail } = &state {
+            return (3, refusal_text(reason, detail.as_deref()));
+        }
+        if rt.connection_lost().dropped {
+            return (4, String::new());
+        }
+        match state {
+            ConnectionState::Connected(_) => {
+                if rt.last_pong().is_some_and(|at| now.saturating_sub(at) > 6000) {
+                    (2, String::new())
+                } else {
+                    (1, String::new())
                 }
-                (3, text)
             }
-            vimp_client::ConnectionState::Closed => (4, String::new()),
-            vimp_client::ConnectionState::Probing => {
+            ConnectionState::Probing => {
                 if self.link.is_linked() {
-                    (0, String::new())
+                    (0, rt.connecting().unwrap_or("").to_string())
                 } else {
                     (5, "0".to_string())
                 }
             }
+            ConnectionState::Closed => (4, String::new()),
+            ConnectionState::Refused { .. } => (3, String::new()),
         }
     }
 
-    fn sync_link(&mut self) {
-        let (link, reason) = self.link_status();
+    fn sync_link(&mut self, now: u64) {
+        let (link, reason) = self.link_status(now);
         if link != self.ui.link {
             if let Some(text) = link_notice(link, &self.server) {
                 let colour = if link == 1 { self.ui.theme.ok } else { self.ui.theme.danger };
@@ -327,6 +367,127 @@ impl ClientShell {
             self.ui.set_link(link);
         }
         self.link_reason = reason;
+    }
+
+    pub fn join_open(&self) -> bool {
+        self.join_open
+    }
+
+    pub fn update_join(&mut self, now: u64) -> bool {
+        let rt = self.link.runtime();
+        let lost = *rt.connection_lost();
+        let lost_showing = lost.lost_since != 0 && !lost.dropped;
+        let dropped = lost.dropped;
+        let refused = matches!(rt.connection_state(), ConnectionState::Refused { .. });
+        let player = rt.player_id();
+        let linked = self.link.is_linked();
+        let busy = self.join_progress.busy;
+        let world_ready = self.world_ready;
+        let open = if lost_showing {
+            false
+        } else if refused {
+            true
+        } else if player.is_none() && !dropped {
+            self.join_hide_after = 0;
+            linked
+        } else if player.is_some() && !dropped {
+            if self.join_done {
+                false
+            } else if busy || !world_ready {
+                self.join_hide_after = 0;
+                true
+            } else {
+                if self.join_hide_after == 0 {
+                    self.join_hide_after = now + 800;
+                }
+                if now < self.join_hide_after {
+                    true
+                } else {
+                    self.join_done = true;
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        self.join_open = open;
+        open
+    }
+
+    pub fn join_screen_view(&self, now: u64) -> JoinScreenView {
+        let mut view = JoinScreenView {
+            server: self.server.clone(),
+            player: self.link.runtime().config.client.name.clone(),
+            ..Default::default()
+        };
+        let mut log = self.join_progress.log.clone();
+        if let Some(refused) = self.refusal() {
+            view.phase = 5;
+            view.headline = "CONNECTION REFUSED".to_string();
+            view.detail = refused;
+            view.resource_count = self.join_progress.resource_count;
+            return view;
+        }
+        let rt = self.link.runtime();
+        if rt.player_id().is_none() {
+            if log.is_empty() {
+                log.push(format!("Connecting to {}", self.server));
+                log.push("Sending handshake...".to_string());
+            }
+            if let Some(connecting) = rt.connecting() {
+                view.phase = 1;
+                view.headline = "CONNECTING".to_string();
+                view.detail = connecting.to_string();
+                view.progress = 0.18 + 0.07 * (0.5 + 0.5 * ((now % 2400) as f32 / 2400.0 * std::f32::consts::PI).sin());
+                log.push(connecting.to_string());
+            } else {
+                view.phase = 0;
+                view.headline = "FETCHING SERVER".to_string();
+                view.detail = "Contacting the server and waiting for a slot...".to_string();
+                view.progress = 0.1 + 0.06 * (0.5 + 0.5 * ((now % 1800) as f32 / 1800.0 * std::f32::consts::PI).sin());
+            }
+        } else if self.join_progress.busy {
+            let p = &self.join_progress;
+            let res_n = p.resource_count.max(1);
+            let dl = (p.file_count as f32 / (res_n * 3 + 1) as f32).min(1.0);
+            let st = p.started_count as f32 / res_n as f32;
+            view.progress = 0.22 + 0.48 * dl + 0.28 * st;
+            if p.started_count < p.resource_count {
+                view.phase = 2;
+                view.headline = if p.started_count == 0 {
+                    "DOWNLOADING RESOURCES".to_string()
+                } else {
+                    "LOADING RESOURCES".to_string()
+                };
+                view.detail = if p.current.is_empty() {
+                    format!("{} files from {} resources", p.file_count, p.resource_count)
+                } else {
+                    p.current.clone()
+                };
+            } else {
+                view.phase = 3;
+                view.headline = "STARTING RESOURCES".to_string();
+                view.detail = format!("{} / {} resources", p.started_count, p.resource_count);
+            }
+            if log.is_empty() {
+                log.push("Requesting resources...".to_string());
+            }
+        } else {
+            view.phase = 4;
+            view.headline = "ENTERING WORLD".to_string();
+            view.detail = if self.world_ready {
+                "Almost there...".to_string()
+            } else {
+                "Loading map and assets...".to_string()
+            };
+            view.progress = if self.world_ready { 0.97 } else { 0.88 };
+            if log.is_empty() {
+                log.push("Handshake complete".to_string());
+            }
+        }
+        view.resource_count = self.join_progress.resource_count;
+        view.log = log;
+        view
     }
 
     pub fn step(&mut self, now: u64, env: &mut dyn HostEnv) -> ShellOutcome {
@@ -355,7 +516,8 @@ impl ClientShell {
         merge_outcome(&mut outcome, applied);
         self.sync_settings();
         self.refresh_names(env);
-        self.sync_link();
+        self.update_join(now);
+        self.sync_link(now);
         outcome
     }
 }
@@ -363,6 +525,7 @@ impl ClientShell {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::net::UdpSocket;
 
     use vimp_client::{MemoryClipboard, PlayerState, RangePlayer};
     use vimp_present::ConsoleKind;
@@ -477,6 +640,19 @@ mod tests {
             Box::new(ApproxMetrics),
             Box::new(MemoryClipboard::default()),
         )
+    }
+
+    fn linked_shell() -> (ClientShell, UdpSocket) {
+        let dummy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = dummy.local_addr().unwrap().to_string();
+        let link = ClientLink::open(&addr, RuntimeConfig::new("Ana")).unwrap();
+        let shell = ClientShell::with_link(
+            link,
+            "Vice Beach".to_string(),
+            Box::new(ApproxMetrics),
+            Box::new(MemoryClipboard::default()),
+        );
+        (shell, dummy)
     }
 
     fn console_texts(shell: &ClientShell) -> Vec<(ConsoleKind, String)> {
@@ -703,5 +879,292 @@ mod tests {
         let o = s.step(504, &mut env);
         assert!(!o.quit);
         let _ = outcome;
+    }
+
+    #[test]
+    fn join_screen_follows_legacy_phases_and_hides_after_800ms() {
+        let (mut s, _dummy) = linked_shell();
+        let mut env = TestEnv::new();
+        let outcome = s.step(100, &mut env);
+        assert!(!outcome.quit);
+        assert_eq!(s.ui.link, 0);
+        assert_eq!(s.link_reason, "");
+        assert!(s.ui.chat.is_empty(), "{:?}", s.ui.chat);
+        assert!(s.join_open());
+        let v = s.join_screen_view(100);
+        assert_eq!(v.phase, 0);
+        assert_eq!(v.headline, "FETCHING SERVER");
+        assert_eq!(v.detail, "Contacting the server and waiting for a slot...");
+        assert_eq!(v.server, "Vice Beach");
+        assert_eq!(v.player, "Ana");
+        assert_eq!(v.log, vec!["Connecting to Vice Beach".to_string(), "Sending handshake...".to_string()]);
+        let expected = 0.1 + 0.06 * (0.5 + 0.5 * ((100.0f32 / 1800.0) * std::f32::consts::PI).sin());
+        assert!((v.progress - expected).abs() < 1e-6);
+
+        let connecting = vimp_proto::Msg::connecting(s.link.runtime().session(), "Waiting for a slot");
+        assert!(s.link.runtime_mut().on_datagram(&connecting, 200));
+        s.step(200, &mut env);
+        assert_eq!(s.ui.link, 0);
+        assert_eq!(s.link_reason, "Waiting for a slot");
+        let v = s.join_screen_view(200);
+        assert_eq!(v.phase, 1);
+        assert_eq!(v.headline, "CONNECTING");
+        assert_eq!(v.detail, "Waiting for a slot");
+        assert_eq!(
+            v.log,
+            vec!["Connecting to Vice Beach".to_string(), "Sending handshake...".to_string(), "Waiting for a slot".to_string()]
+        );
+        let expected = 0.18 + 0.07 * (0.5 + 0.5 * ((200.0f32 / 2400.0) * std::f32::consts::PI).sin());
+        assert!((v.progress - expected).abs() < 1e-6);
+
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, s.link.runtime().session());
+        assert!(s.link.runtime_mut().on_datagram(&welcome, 300));
+        s.step(300, &mut env);
+        assert_eq!(s.ui.link, 1);
+        assert_eq!(s.link_reason, "");
+        assert!(s.ui.notices.iter().any(|n| n.rest == "Connected to Vice Beach" && n.colour == s.ui.theme.ok), "{:?}", s.ui.notices);
+        assert!(s.join_open());
+        let v = s.join_screen_view(300);
+        assert_eq!(v.phase, 4);
+        assert_eq!(v.headline, "ENTERING WORLD");
+        assert_eq!(v.detail, "Almost there...");
+        assert!((v.progress - 0.97).abs() < 1e-6);
+        assert_eq!(v.log, vec!["Handshake complete".to_string()]);
+
+        s.step(1099, &mut env);
+        assert!(s.join_open());
+        s.step(1100, &mut env);
+        assert!(!s.join_open());
+        s.step(2000, &mut env);
+        assert!(!s.join_open());
+        assert_eq!(s.ui.link, 1);
+    }
+
+    #[test]
+    fn join_screen_waits_for_world_ready_and_resource_phases_show_progress() {
+        let mut s = shell();
+        s.world_ready = false;
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, s.link.runtime().session());
+        assert!(s.link.runtime_mut().on_datagram(&welcome, 100));
+        assert!(s.update_join(100));
+        assert!(s.join_open());
+        let v = s.join_screen_view(100);
+        assert_eq!(v.phase, 4);
+        assert_eq!(v.headline, "ENTERING WORLD");
+        assert_eq!(v.detail, "Loading map and assets...");
+        assert!((v.progress - 0.88).abs() < 1e-6);
+        assert!(s.update_join(5000));
+        assert!(s.join_open());
+        s.world_ready = true;
+        assert!(s.update_join(5100));
+        let v = s.join_screen_view(5100);
+        assert_eq!(v.detail, "Almost there...");
+        assert!((v.progress - 0.97).abs() < 1e-6);
+        assert!(s.update_join(5899));
+        assert!(!s.update_join(5900));
+        assert!(!s.join_open());
+        assert!(!s.update_join(7000));
+
+        let mut s = shell();
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, s.link.runtime().session());
+        assert!(s.link.runtime_mut().on_datagram(&welcome, 100));
+        s.join_progress = JoinProgress {
+            busy: true,
+            resource_count: 4,
+            file_count: 3,
+            started_count: 0,
+            current: "car.lua".into(),
+            log: Vec::new(),
+            ..Default::default()
+        };
+        assert!(s.update_join(100));
+        let v = s.join_screen_view(100);
+        assert_eq!(v.phase, 2);
+        assert_eq!(v.headline, "DOWNLOADING RESOURCES");
+        assert_eq!(v.detail, "car.lua");
+        assert_eq!(v.resource_count, 4);
+        assert_eq!(v.log, vec!["Requesting resources...".to_string()]);
+        let expected = 0.22 + 0.48 * (3.0 / 13.0);
+        assert!((v.progress - expected).abs() < 1e-6);
+
+        s.join_progress.started_count = 1;
+        s.join_progress.file_count = 0;
+        s.join_progress.current.clear();
+        s.join_progress.log = vec!["from the resource layer".into()];
+        let v = s.join_screen_view(150);
+        assert_eq!(v.phase, 2);
+        assert_eq!(v.headline, "LOADING RESOURCES");
+        assert_eq!(v.detail, "0 files from 4 resources");
+        assert_eq!(v.log, vec!["from the resource layer".to_string()]);
+        assert!((v.progress - (0.22 + 0.28 / 4.0)).abs() < 1e-6);
+
+        s.join_progress.started_count = 4;
+        assert!(s.update_join(5000));
+        let v = s.join_screen_view(5000);
+        assert_eq!(v.phase, 3);
+        assert_eq!(v.headline, "STARTING RESOURCES");
+        assert_eq!(v.detail, "4 / 4 resources");
+        assert!((v.progress - 0.5).abs() < 1e-6);
+
+        s.join_progress.busy = false;
+        assert!(s.update_join(6000));
+        assert!(s.update_join(6799));
+        assert!(!s.update_join(6800));
+        assert!(!s.join_open());
+    }
+
+    #[test]
+    fn refused_server_opens_the_join_screen_with_the_full_reason_and_badge_link_3() {
+        let (mut s, _dummy) = linked_shell();
+        let mut env = TestEnv::new();
+        let refuse = vimp_proto::Msg::refuse_with_text("Update VI:MP", "This server runs a newer VI:MP.");
+        assert!(s.link.runtime_mut().on_datagram(&refuse, 100));
+        s.step(100, &mut env);
+        assert_eq!(s.ui.link, 3);
+        assert_eq!(s.link_reason, "This server runs a newer VI:MP.");
+        assert!(s.join_open());
+        assert!(s.ui.notices.iter().any(|n| n.rest == "The server refused the connection"), "{:?}", s.ui.notices);
+        let texts = console_texts(&s);
+        assert!(
+            texts.iter().any(|(k, t)| *k == ConsoleKind::Warning && t == "refused by the server: Update VI:MP (This server runs a newer VI:MP.)"),
+            "{texts:?}"
+        );
+        let v = s.join_screen_view(100);
+        assert_eq!(v.phase, 5);
+        assert_eq!(v.headline, "CONNECTION REFUSED");
+        assert_eq!(v.detail, "This server runs a newer VI:MP.");
+
+        s.step(5000, &mut env);
+        assert_eq!(s.ui.link, 3);
+        assert_eq!(s.link_reason, "This server runs a newer VI:MP.");
+        assert!(s.join_open());
+        assert!(s.link.runtime().lost_box(5000).is_none());
+
+        let (mut plain, _dummy2) = linked_shell();
+        let refuse = vimp_proto::Msg::Refuse { reason: "server full".into() }.encode();
+        assert!(plain.link.runtime_mut().on_datagram(&refuse, 10));
+        plain.step(10, &mut env);
+        assert_eq!(plain.ui.link, 3);
+        assert_eq!(plain.link_reason, "server full");
+        let v = plain.join_screen_view(10);
+        assert_eq!(v.phase, 5);
+        assert_eq!(v.headline, "CONNECTION REFUSED");
+        assert_eq!(v.detail, "server full");
+    }
+
+    #[test]
+    fn badge_link_turns_amber_on_stale_pong_and_recovers() {
+        let mut s = shell();
+        s.server = "Vice Beach".into();
+        let mut env = TestEnv::new();
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, s.link.runtime().session());
+        assert!(s.link.runtime_mut().on_datagram(&welcome, 100));
+        s.step(100, &mut env);
+        assert_eq!(s.ui.link, 1);
+        assert_eq!(s.link_reason, "");
+        assert_eq!(s.link.runtime().last_pong(), None);
+
+        let pong = vimp_proto::Msg::Pong { t: 1, server_ms: 5000 }.encode();
+        assert!(s.link.runtime_mut().on_datagram(&pong, 200));
+        s.step(200, &mut env);
+        assert_eq!(s.ui.link, 1);
+        assert_eq!(s.link.runtime().last_pong(), Some(200));
+
+        let rel = vimp_proto::Msg::Rel {
+            seq: 1,
+            item: vimp_proto::Item::Blob { kind: 250, more: false, data: Vec::new() },
+        }
+        .encode();
+        assert!(s.link.runtime_mut().on_datagram(&rel, 6250));
+        s.step(6250, &mut env);
+        assert_eq!(s.ui.link, 2);
+        assert_eq!(s.link_reason, "");
+        assert!(s.ui.notices.iter().any(|n| n.rest == "Lost the connection to the server"), "{:?}", s.ui.notices);
+        assert!(s.link.runtime().lost_box(6250).is_none());
+
+        assert!(s.link.runtime_mut().on_datagram(&pong, 6300));
+        s.step(6300, &mut env);
+        assert_eq!(s.ui.link, 1);
+        assert_eq!(s.link.runtime().last_pong(), Some(6300));
+        assert_eq!(s.ui.notices.iter().filter(|n| n.rest == "Connected to Vice Beach").count(), 2, "{:?}", s.ui.notices);
+    }
+
+    #[test]
+    fn lost_box_counts_down_comes_back_and_then_drops_with_logs_and_badge() {
+        let (mut s, _dummy) = linked_shell();
+        let mut env = TestEnv::new();
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, s.link.runtime().session());
+        assert!(s.link.runtime_mut().on_datagram(&welcome, 100));
+        s.step(100, &mut env);
+        assert!(s.join_open());
+        assert_eq!(s.ui.link, 1);
+        s.step(1000, &mut env);
+        assert!(!s.join_open());
+        assert_eq!(s.ui.link, 1);
+        let _ = s.take_logs();
+
+        s.step(3110, &mut env);
+        let logs = s.take_logs();
+        assert!(
+            logs.iter().any(|l| l == "net: nothing from the server for 3 s: the connection-lost box counts down 15 s"),
+            "{logs:?}"
+        );
+        assert!(!s.join_open());
+        assert_eq!(s.ui.link, 1);
+        let b = s.link.runtime().lost_box(3110).unwrap();
+        assert_eq!((b.left, b.dropped), (15, false));
+        assert!((b.frac - 1.0).abs() < 1e-6);
+
+        s.step(4000, &mut env);
+        assert!(s.take_logs().is_empty());
+        s.step(7500, &mut env);
+        assert!(s.take_logs().is_empty());
+        let b = s.link.runtime().lost_box(7500).unwrap();
+        assert_eq!(b.left, 11);
+        assert!(!b.dropped);
+        assert!((b.frac - (1.0 - 4390.0 / 15000.0)).abs() < 1e-5);
+
+        let pong = vimp_proto::Msg::Pong { t: 1, server_ms: 7000 }.encode();
+        assert!(s.link.runtime_mut().on_datagram(&pong, 8000));
+        s.step(8000, &mut env);
+        let logs = s.take_logs();
+        assert!(logs.iter().any(|l| l == "net: the server answers again: the connection-lost box goes"), "{logs:?}");
+        assert!(s.link.runtime().lost_box(8000).is_none());
+        assert_eq!(s.ui.link, 1);
+        assert!(!s.join_open());
+
+        s.step(11000, &mut env);
+        let logs = s.take_logs();
+        assert!(
+            logs.iter().any(|l| l == "net: nothing from the server for 3 s: the connection-lost box counts down 15 s"),
+            "{logs:?}"
+        );
+        assert_eq!(s.link.runtime().lost_box(11000).unwrap().left, 15);
+
+        s.step(26000, &mut env);
+        let logs = s.take_logs();
+        assert!(
+            logs.iter().any(|l| l == "net: the server sent nothing for 18 s: disconnected (join again from the launcher)"),
+            "{logs:?}"
+        );
+        assert_eq!(s.ui.link, 4);
+        assert_eq!(s.link_reason, "");
+        assert!(!s.join_open());
+        assert_eq!(s.link.runtime().connection_state(), ConnectionState::Closed);
+        assert!(s.link.runtime().player_id().is_none());
+        assert!(s.ui.notices.iter().any(|n| n.rest == "Disconnected: the server stopped answering"), "{:?}", s.ui.notices);
+        let texts = console_texts(&s);
+        assert!(texts.iter().any(|(k, t)| *k == ConsoleKind::Warning && t == "disconnected from the server"), "{texts:?}");
+        let b = s.link.runtime().lost_box(26000).unwrap();
+        assert!(b.dropped);
+        assert_eq!(b.left, 15);
+        assert!(s.link.runtime().lost_box(26000 + 9999).is_some());
+        assert!(s.link.runtime().lost_box(26000 + 10000).is_none());
+
+        s.step(36000, &mut env);
+        assert!(s.take_logs().is_empty());
+        assert_eq!(s.ui.link, 4);
+        assert!(s.link.runtime().lost_box(36000).is_none());
+        assert!(s.link.runtime_mut().tick(37000, None).is_empty());
     }
 }

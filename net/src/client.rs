@@ -78,6 +78,7 @@ pub fn to_legacy_pose(pose: &WirePose) -> vimp_proto::Pose {
 pub struct V3Client {
     pub ack: ReadyAck,
     pub clock: ClockSync,
+    pub last_pong: Option<u64>,
     pub last_snapshot_tick: Option<u32>,
     pub remotes: BTreeMap<u16, SnapshotEntry>,
     pub snapshots_received: u64,
@@ -106,6 +107,7 @@ impl V3Client {
         V3Client {
             ack,
             clock,
+            last_pong: None,
             last_snapshot_tick: None,
             remotes: BTreeMap::new(),
             snapshots_received: 0,
@@ -220,6 +222,7 @@ impl V3Client {
             Kind::Pong => {
                 let Ok(pong) = Pong::decode_frame(frame) else { return false };
                 self.clock.on_pong(pong.client_ms, pong.server_ms, now);
+                self.last_pong = Some(now);
                 true
             }
             Kind::Snapshot => {
@@ -387,6 +390,19 @@ pub struct ClientCore {
     session: u64,
     state: State,
     last_probe: Option<u64>,
+    closed: bool,
+}
+
+fn legacy_client(config: &ClientConfig) -> LegacyClient {
+    let mut legacy = LegacyClient::new(&config.name);
+    legacy.session = config.session;
+    if !config.key.is_empty() {
+        legacy.key = Some(config.key.clone());
+    }
+    if !config.discord_pass.is_empty() {
+        legacy.discord_pass = Some(config.discord_pass.clone());
+    }
+    legacy
 }
 
 impl ClientCore {
@@ -394,7 +410,11 @@ impl ClientCore {
         let session = if config.session == 0 { fresh_session(&config.name) } else { config.session };
         let mut config = config;
         config.session = session;
-        ClientCore { config, session, state: State::Probing, last_probe: None }
+        ClientCore { config, session, state: State::Probing, last_probe: None, closed: false }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed || matches!(&self.state, State::V3(v3) if v3.closed)
     }
 
     pub fn session(&self) -> u64 {
@@ -519,6 +539,9 @@ impl ClientCore {
     }
 
     pub fn tick(&mut self, now: u64) -> Vec<Vec<u8>> {
+        if self.closed {
+            return Vec::new();
+        }
         if matches!(self.state, State::Probing) {
             if self.last_probe.is_none_or(|last| now.saturating_sub(last) >= PROBE_INTERVAL_MS) {
                 self.last_probe = Some(now);
@@ -534,9 +557,24 @@ impl ClientCore {
     }
 
     pub fn on_datagram(&mut self, datagram: &[u8], now: u64) -> bool {
+        if self.is_closed() {
+            return false;
+        }
         if matches!(self.state, State::Probing) {
             match client_handle_reply(datagram, self.session, self.config.features) {
-                Reply::Ignore => false,
+                Reply::Ignore => {
+                    if datagram.len() >= 3 && datagram[..2] == vimp_proto::MAGIC {
+                        if let Some((session, _)) = vimp_proto::Msg::read_connecting(datagram) {
+                            if session == self.session {
+                                let mut legacy = legacy_client(&self.config);
+                                legacy.on_datagram(datagram, now);
+                                self.state = State::Legacy(Box::new(legacy));
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
                 Reply::Refused { reason, detail } => {
                     self.state = State::Refused { reason, detail };
                     true
@@ -547,14 +585,7 @@ impl ClientCore {
                     true
                 }
                 Reply::Legacy { .. } => {
-                    let mut legacy = LegacyClient::new(&self.config.name);
-                    legacy.session = self.session;
-                    if !self.config.key.is_empty() {
-                        legacy.key = Some(self.config.key.clone());
-                    }
-                    if !self.config.discord_pass.is_empty() {
-                        legacy.discord_pass = Some(self.config.discord_pass.clone());
-                    }
+                    let mut legacy = legacy_client(&self.config);
                     legacy.on_datagram(datagram, now);
                     let welcomed = legacy.id.is_some();
                     if welcomed {
@@ -577,6 +608,9 @@ impl ClientCore {
                     if datagram[..2] != vimp_proto::MAGIC {
                         return false;
                     }
+                    if !legacy.accepts(datagram) {
+                        return false;
+                    }
                     legacy.on_datagram(datagram, now);
                     true
                 }
@@ -586,6 +620,9 @@ impl ClientCore {
     }
 
     pub fn queue_move(&mut self, net: u16, pose: &Pose, now: u64) -> Result<(), SendError> {
+        if self.is_closed() {
+            return Err(SendError::NotConnected);
+        }
         match &mut self.state {
             State::V3(v3) => v3.queue_move(net, pose, now),
             State::Legacy(legacy) => {
@@ -600,9 +637,24 @@ impl ClientCore {
     }
 
     pub fn bye(&mut self) -> Vec<u8> {
+        if self.closed {
+            return Vec::new();
+        }
         match &mut self.state {
-            State::V3(v3) => v3.queue_bye().unwrap_or_default(),
-            State::Legacy(legacy) => legacy.bye(),
+            State::V3(v3) => {
+                let out = v3.queue_bye().unwrap_or_default();
+                if !out.is_empty() {
+                    self.closed = true;
+                }
+                out
+            }
+            State::Legacy(legacy) => {
+                let out = legacy.bye();
+                if !out.is_empty() {
+                    self.closed = true;
+                }
+                out
+            }
             State::Probing | State::Refused { .. } => Vec::new(),
         }
     }

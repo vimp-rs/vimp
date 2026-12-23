@@ -381,3 +381,231 @@ fn v3_runtime_says_hello_scripts_and_gets_script_blobs_and_resmon_answers() {
     assert_eq!(rt.resmon().srv.len(), 1);
     assert_eq!(rt.resmon().srv[0].name, "chat");
 }
+
+#[test]
+fn legacy_connection_lost_counts_down_and_disconnect_clears_the_session() {
+    let mut rt = ClientRuntime::new(RuntimeConfig::new("OldSchool"));
+    let welcome = Msg::welcome_with_session(5, 20, 5000, rt.session());
+    assert!(rt.on_datagram(&welcome, 100));
+    assert_eq!(rt.connection_state(), ConnectionState::Connected(Protocol::Legacy));
+    let _ = rt.take_events();
+
+    let mut seq = 1u32;
+    let mut send_blob = |rt: &mut ClientRuntime, kind: u8, body: &[u8]| {
+        for item in blob::split(kind, body) {
+            let frame = Msg::Rel { seq, item }.encode();
+            seq += 1;
+            assert!(rt.on_datagram(&frame, 110));
+        }
+    };
+    let list = [(5u16, "OldSchool"), (6, "Other")];
+    send_blob(&mut rt, roster::KIND_PLAYERS, &blob::players(list));
+    send_blob(&mut rt, blob::KIND_CONVAR, &blob::convar(serverui::ALL_CONVAR, "off"));
+    let usage = [blob::ResUsage { name: "chat".into(), ms_per_s: 1.0, peak_ms: 0.5, mem_kb: 100 }];
+    send_blob(&mut rt, blob::KIND_RESMON, &blob::resmon(blob::RESMON_OK, &usage));
+    rt.resmon_mut().set_local(vec![vimp_client::Row { name: "local".into(), ms: 0.2, peak_ms: 0.3, kb: 64 }]);
+    assert_eq!(rt.last_heard(), 110);
+    assert_eq!(rt.roster().len(), 2);
+    assert!(rt.server_ui().any());
+    let _ = rt.take_events();
+
+    let _ = rt.tick(3109, None);
+    assert!(!rt.take_events().iter().any(|e| matches!(e, RuntimeEvent::NetLostShown { .. } | RuntimeEvent::NetLostBack)));
+    assert_eq!(rt.lost_box(3109), None);
+
+    let _ = rt.tick(3110, None);
+    let events = rt.take_events();
+    assert!(events.contains(&RuntimeEvent::NetLostShown { after_s: 3, countdown_s: 15 }), "{events:?}");
+    assert_eq!(rt.connection_lost().lost_since, 3110);
+    let boxed = rt.lost_box(3110).unwrap();
+    assert_eq!((boxed.left, boxed.dropped), (15, false));
+    assert!((boxed.frac - 1.0).abs() < 1e-6);
+    assert_eq!(rt.connection_state(), ConnectionState::Connected(Protocol::Legacy));
+
+    let _ = rt.tick(3110, None);
+    assert_eq!(rt.take_events(), Vec::new());
+    let _ = rt.tick(18000, None);
+    assert_eq!(rt.take_events(), Vec::new());
+    let boxed = rt.lost_box(18000).unwrap();
+    assert_eq!(boxed.left, 1);
+    assert!((boxed.frac - (1.0 - 14890.0 / 15000.0)).abs() < 1e-5);
+
+    let out = rt.tick(18110, None);
+    assert!(out.iter().any(|d| matches!(Msg::decode(d), Some(Msg::Bye))), "no BYE in {out:?}");
+    let events = rt.take_events();
+    assert!(events.contains(&RuntimeEvent::NetLostDropped { silent_s: 18 }), "{events:?}");
+    assert!(events.contains(&RuntimeEvent::Closed), "{events:?}");
+    assert!(events.contains(&RuntimeEvent::ServerUiChanged { off: vimp_client::Off::default() }), "{events:?}");
+    assert_eq!(rt.connection_state(), ConnectionState::Closed);
+    assert_eq!(rt.player_id(), None);
+    assert_eq!(rt.protocol(), None);
+    assert!(!rt.ever_joined());
+    assert!(rt.roster().is_empty());
+    assert!(!rt.roster_on());
+    assert!(rt.convars().is_empty());
+    assert_eq!(rt.server_ui(), &vimp_client::Off::default());
+    assert!(!rt.server_ui().any());
+    assert!(rt.resmon().srv.is_empty());
+    assert!(rt.resmon().mine.is_empty());
+    assert_eq!(rt.resmon().srv_status, None);
+    assert!(rt.connection_lost().dropped);
+    assert_eq!(rt.connection_lost().lost_since, 0);
+    let dropped_box = rt.lost_box(18110).unwrap();
+    assert!(dropped_box.dropped);
+    assert_eq!(dropped_box.left, 15);
+    assert!(rt.lost_box(18110 + 9999).is_some());
+    assert_eq!(rt.lost_box(18110 + 10000), None);
+
+    assert!(rt.tick(20000, None).is_empty());
+    assert!(rt.tick(40000, Some(&vimp_proto::Pose::default())).is_empty());
+    assert!(!rt.on_datagram(&Msg::Pong { t: 1, server_ms: 2 }.encode(), 40010));
+    assert!(!rt.on_datagram(&welcome, 40020));
+    assert_eq!(rt.send_chat("hi"), Err(SendError::NotConnected));
+    assert_eq!(rt.send_blob(blob::KIND_HELLO_CHAT, &[]), Err(SendError::NotConnected));
+    assert!(rt.bye().is_empty());
+    assert_eq!(rt.last_heard(), 110);
+}
+
+#[test]
+fn legacy_connection_answer_before_zero_takes_the_box_away_and_token_filters_heard() {
+    let mut rt = ClientRuntime::new(RuntimeConfig::new("OldSchool"));
+    let welcome = Msg::welcome_with_session(5, 20, 5000, rt.session());
+    assert!(rt.on_datagram(&welcome, 100));
+    let _ = rt.take_events();
+    for now in [100, 1500, 3099] {
+        let _ = rt.tick(now, None);
+        assert_eq!(rt.lost_box(now), None);
+    }
+    let _ = rt.tick(3100, None);
+    assert!(rt.take_events().contains(&RuntimeEvent::NetLostShown { after_s: 3, countdown_s: 15 }));
+    assert!(rt.lost_box(3100).is_some());
+
+    let pong = Msg::Pong { t: 7, server_ms: 5000 }.encode();
+    assert!(rt.on_datagram(&pong, 3200));
+    assert_eq!(rt.last_pong(), Some(3200));
+    assert_eq!(rt.last_heard(), 3200);
+    let _ = rt.tick(3200, None);
+    let events = rt.take_events();
+    assert!(events.contains(&RuntimeEvent::NetLostBack), "{events:?}");
+    assert!(!rt.connection_lost().dropped);
+    assert_eq!(rt.connection_lost().lost_since, 0);
+    assert_eq!(rt.lost_box(3200), None);
+    assert_eq!(rt.connection_state(), ConnectionState::Connected(Protocol::Legacy));
+    assert_eq!(rt.player_id(), Some(5));
+
+    rt.net_mut().legacy_mut().unwrap().session_token = 777;
+    let wrong = Msg::wrap_token(1234, &pong);
+    assert!(!rt.on_datagram(&wrong, 3300));
+    assert_eq!(rt.last_heard(), 3200);
+    assert_eq!(rt.last_pong(), Some(3200));
+    let good = Msg::wrap_token(777, &pong);
+    assert!(rt.on_datagram(&good, 3400));
+    assert_eq!(rt.last_heard(), 3400);
+    assert_eq!(rt.last_pong(), Some(3400));
+}
+
+#[test]
+fn v3_connection_lost_counts_down_and_stops_after_drop() {
+    let mut rt = connect_fake_v3(KNOWN_FEATURES, 100);
+    let _ = rt.take_events();
+    assert_eq!(rt.last_heard(), 100);
+    assert!(rt.ever_joined());
+    let _ = rt.tick(3099, None);
+    assert_eq!(rt.lost_box(3099), None);
+    let _ = rt.tick(3100, None);
+    assert!(rt.take_events().contains(&RuntimeEvent::NetLostShown { after_s: 3, countdown_s: 15 }));
+    assert_eq!(rt.connection_lost().lost_since, 3100);
+    assert_eq!(rt.lost_box(3100).unwrap().left, 15);
+
+    let mut pong = Vec::new();
+    vimp_wire::Pong { client_ms: 1000, server_ms: 5050 }.encode(&mut pong).unwrap();
+    assert!(rt.on_datagram(&pong, 3200));
+    assert_eq!(rt.last_pong(), Some(3200));
+    let _ = rt.tick(3200, None);
+    let events = rt.take_events();
+    assert!(events.contains(&RuntimeEvent::NetLostBack), "{events:?}");
+    assert_eq!(rt.lost_box(3200), None);
+    assert_eq!(rt.connection_state(), ConnectionState::Connected(Protocol::V3));
+
+    let _ = rt.tick(6199, None);
+    assert_eq!(rt.lost_box(6199), None);
+    let _ = rt.tick(6200, None);
+    assert!(rt.take_events().contains(&RuntimeEvent::NetLostShown { after_s: 3, countdown_s: 15 }));
+    let out = rt.tick(21200, None);
+    assert!(
+        out.iter().any(|d| matches!(Frame::parse(d), Ok(frame) if frame.kind == Kind::Bye)),
+        "no v3 BYE among {} datagrams",
+        out.len()
+    );
+    let events = rt.take_events();
+    assert!(events.contains(&RuntimeEvent::NetLostDropped { silent_s: 18 }), "{events:?}");
+    assert!(events.contains(&RuntimeEvent::Closed), "{events:?}");
+    assert_eq!(rt.connection_state(), ConnectionState::Closed);
+    assert_eq!(rt.player_id(), None);
+    assert_eq!(rt.protocol(), None);
+    assert!(!rt.ever_joined());
+    assert!(rt.lost_box(21200).unwrap().dropped);
+    assert_eq!(rt.lost_box(21200 + 10000), None);
+    assert!(rt.tick(22000, None).is_empty());
+    assert!(rt.tick(50000, None).is_empty());
+    assert!(!rt.on_datagram(&pong, 50010));
+    let mut reliable = Vec::new();
+    Reliable {
+        ack_upto: 0,
+        ack_mask: 0,
+        items: vec![(1, WireItem::Blob { kind: blob::KIND_DEVTOOLS, more: false, data: vec![1] })],
+    }
+    .encode(&mut reliable)
+    .unwrap();
+    assert!(!rt.on_datagram(&reliable, 50020));
+    assert_eq!(rt.send_chat("hi"), Err(SendError::NotConnected));
+}
+
+#[test]
+fn connection_lost_stays_quiet_before_joining() {
+    let mut rt = ClientRuntime::new(RuntimeConfig::new("OldSchool"));
+    let _ = rt.tick(0, None);
+    for now in [3000, 10000, 60000] {
+        let _ = rt.tick(now, None);
+        assert_eq!(rt.lost_box(now), None);
+        assert!(
+            !rt.take_events().iter().any(|e| matches!(
+                e,
+                RuntimeEvent::NetLostShown { .. } | RuntimeEvent::NetLostBack | RuntimeEvent::NetLostDropped { .. }
+            )),
+            "lost event before joining at {now}"
+        );
+    }
+    assert_eq!(rt.connection_state(), ConnectionState::Probing);
+    assert!(!rt.ever_joined());
+
+    let connecting = Msg::connecting(rt.session(), "waiting for a slot");
+    assert!(rt.on_datagram(&connecting, 60010));
+    assert_eq!(rt.connecting(), Some("waiting for a slot"));
+    assert_eq!(rt.connection_state(), ConnectionState::Probing);
+    let _ = rt.tick(100000, None);
+    assert_eq!(rt.lost_box(100000), None);
+    assert!(!rt.take_events().iter().any(|e| matches!(e, RuntimeEvent::NetLostShown { .. })));
+    assert_eq!(rt.connection_state(), ConnectionState::Probing);
+}
+
+#[test]
+fn runtime_refusal_keeps_the_full_text() {
+    let mut rt = ClientRuntime::new(RuntimeConfig::new("OldSchool"));
+    let refuse = Msg::refuse_with_text("Update VI:MP", "This server runs a newer VI:MP.");
+    assert!(rt.on_datagram(&refuse, 5));
+    let expected = ConnectionState::Refused {
+        reason: "Update VI:MP".into(),
+        detail: Some("This server runs a newer VI:MP.".into()),
+    };
+    assert_eq!(rt.connection_state(), expected);
+    assert_eq!(rt.refusal(), Some(("Update VI:MP", Some("This server runs a newer VI:MP."))));
+    let events = rt.take_events();
+    assert!(
+        events.contains(&RuntimeEvent::Refused { reason: "Update VI:MP".into(), detail: Some("This server runs a newer VI:MP.".into()) }),
+        "{events:?}"
+    );
+    assert!(!rt.ever_joined());
+    let _ = rt.tick(10000, None);
+    assert!(rt.lost_box(10000).is_none());
+}

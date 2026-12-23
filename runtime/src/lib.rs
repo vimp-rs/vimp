@@ -2,6 +2,7 @@ pub mod chat;
 pub mod chatcmd;
 pub mod config;
 pub mod host;
+pub mod netlost;
 pub mod playback;
 pub mod resmon;
 pub mod roster;
@@ -20,12 +21,13 @@ pub use host::{
     console_spec, setting_spec, ConsoleKind, ConsoleSettings, ConsoleSpec, Host, HostAction, HostEnv, PlayerState,
     RangePlayer, SettingKind, SettingSpec, Tone, CONSOLE_SPECS, SETTINGS,
 };
+pub use netlost::{LostBox, Out as NetLostOut, Watch as NetLostWatch, DROPPED_SHOW_MS};
 pub use playback::{tdiff, PoseTimeline};
 pub use resmon::{
     local_empty, mem_text, ms_text, read_resmon, server_empty, sort_rows, summarize, ResmonState, Row, TableSummary,
 };
 pub use roster::Entry;
-pub use runtime::{ClientRuntime, ConnectionState, Protocol, RuntimeConfig, RuntimeEvent};
+pub use runtime::{ClientRuntime, ConnectionState, JoinProgress, Protocol, RuntimeConfig, RuntimeEvent};
 pub use serverui::{Off, Part};
 pub use transport::{ClientLink, LinkStats, LinkStep, UdpTransport, MAX_DATAGRAM, RECEIVE_BATCH};
 pub use world::{RemotePlayer, RemotePose, RemoteWorld};

@@ -154,11 +154,39 @@ fn computer_name() -> String {
         .unwrap_or_else(|| "Player".to_string())
 }
 
+fn atoi(text: &str) -> i32 {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut sign = 1i64;
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        if bytes[i] == b'-' {
+            sign = -1;
+        }
+        i += 1;
+    }
+    let mut value = 0i64;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = (value * 10 + i64::from(bytes[i] - b'0')).min(i64::from(i32::MAX) + 1);
+        i += 1;
+    }
+    (sign * value).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+fn ini_seconds(ini: Option<&Ini>, key: &str, default: &str, lo: i32, hi: i32) -> u64 {
+    let raw = option_value(ini, key).unwrap_or_else(|| default.to_string());
+    atoi(&raw).clamp(lo, hi) as u64 * 1000
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientOptions {
     pub server: String,
     pub name: String,
     pub password: String,
+    pub conn_lost_after_ms: u64,
+    pub conn_lost_countdown_ms: u64,
 }
 
 impl Default for ClientOptions {
@@ -167,6 +195,8 @@ impl Default for ClientOptions {
             server: DEFAULT_SERVER.to_string(),
             name: computer_name(),
             password: String::new(),
+            conn_lost_after_ms: 3000,
+            conn_lost_countdown_ms: 15000,
         }
     }
 }
@@ -188,12 +218,22 @@ impl ClientOptions {
             raw_name
         };
         let password = option_value(ini, "password").unwrap_or_default();
-        ClientOptions { server, name, password }
+        let conn_lost_after_ms = ini_seconds(ini, "conn_lost_after", "3", 0, 60);
+        let conn_lost_countdown_ms = ini_seconds(ini, "conn_lost_countdown", "15", 1, 300);
+        ClientOptions {
+            server,
+            name,
+            password,
+            conn_lost_after_ms,
+            conn_lost_countdown_ms,
+        }
     }
 
     pub fn runtime_config(&self) -> RuntimeConfig {
         let mut config = RuntimeConfig::new(self.name.clone());
         config.client.password = self.password.clone();
+        config.conn_lost_after_ms = self.conn_lost_after_ms;
+        config.conn_lost_countdown_ms = self.conn_lost_countdown_ms;
         config
     }
 }
@@ -249,5 +289,35 @@ mod tests {
         let none = ClientOptions::from_ini(None);
         assert_eq!(none.server, DEFAULT_SERVER);
         assert!(!none.name.is_empty());
+    }
+
+    #[test]
+    fn connection_lost_ini_options_clamp_and_reach_runtime_config() {
+        let ini = Ini::parse("[vimp]\nconn_lost_after=7\nconn_lost_countdown=25\n");
+        let opts = ClientOptions::from_ini(Some(&ini));
+        assert_eq!(opts.conn_lost_after_ms, 7000);
+        assert_eq!(opts.conn_lost_countdown_ms, 25000);
+        let config = opts.runtime_config();
+        assert_eq!(config.conn_lost_after_ms, 7000);
+        assert_eq!(config.conn_lost_countdown_ms, 25000);
+
+        let ini = Ini::parse("[vimp]\nconn_lost_after=500\nconn_lost_countdown=0\n");
+        let opts = ClientOptions::from_ini(Some(&ini));
+        assert_eq!(opts.conn_lost_after_ms, 60000);
+        assert_eq!(opts.conn_lost_countdown_ms, 1000);
+
+        let ini = Ini::parse("[vimp]\nconn_lost_after=-5\nconn_lost_countdown=999\n");
+        let opts = ClientOptions::from_ini(Some(&ini));
+        assert_eq!(opts.conn_lost_after_ms, 0);
+        assert_eq!(opts.conn_lost_countdown_ms, 300000);
+
+        let ini = Ini::parse("[vimp]\nconn_lost_after=abc\nconn_lost_countdown=12x\n");
+        let opts = ClientOptions::from_ini(Some(&ini));
+        assert_eq!(opts.conn_lost_after_ms, 0);
+        assert_eq!(opts.conn_lost_countdown_ms, 12000);
+
+        let defaults = ClientOptions::from_ini(None);
+        assert_eq!(defaults.conn_lost_after_ms, 3000);
+        assert_eq!(defaults.conn_lost_countdown_ms, 15000);
     }
 }

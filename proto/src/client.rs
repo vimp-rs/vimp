@@ -42,6 +42,8 @@ pub struct Client {
     pub refused: Option<String>,
     /// What the server's scripts show while they decide whether to let us in (CONNECTING).
     pub connecting: Option<String>,
+    /// Local clock time of the last PONG from the server (0: none yet).
+    pub last_pong: Option<u64>,
     pub clock: ClockSync,
     tx: RelSend,
     rx: RelRecv,
@@ -110,6 +112,7 @@ impl Client {
             id: None,
             refused: None,
             connecting: None,
+            last_pong: None,
             clock: ClockSync::default(),
             tx: RelSend::default(),
             rx: RelRecv::default(),
@@ -167,6 +170,13 @@ impl Client {
             self.out.push(Msg::wrap_token(self.session_token, &dgram));
         } else {
             self.out.push(dgram);
+        }
+    }
+
+    pub fn accepts(&self, b: &[u8]) -> bool {
+        match Msg::unwrap_token(b) {
+            Some((tok, _)) => self.session_token == 0 || tok == self.session_token,
+            None => true,
         }
     }
 
@@ -245,7 +255,10 @@ impl Client {
                 }
             }
             Msg::Refuse { reason } => self.refused = Some(Msg::refuse_text(b).unwrap_or(reason)),
-            Msg::Pong { t, server_ms } => self.clock.on_pong(t, server_ms, now),
+            Msg::Pong { t, server_ms } => {
+                self.clock.on_pong(t, server_ms, now);
+                self.last_pong = Some(now);
+            }
             Msg::Snapshot { moved, .. } => {
                 if let Some((upto, mask)) = Msg::snapshot_ack(b) {
                     self.tx.on_ack_at(upto, mask, now);

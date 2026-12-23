@@ -7,7 +7,7 @@ use vimp_present::{
 };
 use vimp_client::{resmon, Part};
 use vimp_ui::metrics::Metrics;
-use vimp_ui::{BadgeView, DrawList, ResmonTable, ResmonView, Theme, Viewport};
+use vimp_ui::{BadgeView, DrawList, LostView, ResmonTable, ResmonView, Theme, Viewport};
 
 use crate::client::ClientShell;
 use crate::input::KeyEdge;
@@ -231,43 +231,46 @@ pub fn compose_client_scene(
     }
     client.ui.begin(viewport.width, viewport.height, now);
     let mut hud = DrawList::new(client.ui.view);
-    let ui = &mut client.ui;
-    if !client.link.runtime().server_ui().is_off(Part::Chat) {
-        let chat_view = client.chat.view(
-            &ui.settings,
-            client.link.runtime().server_chat(),
-            ui.chat.len(),
-        );
-        ui.draw_chat(&mut hud, &chat_view);
-    }
-    ui.draw_notices(&mut hud);
-    if ui.link != 5 && !client.link.runtime().server_ui().is_off(Part::Badge) {
-        let ping = client
-            .link
-            .runtime()
-            .ping_ms()
-            .unwrap_or(0)
-            .min(i32::MAX as u64) as i32;
-        let badge = BadgeView {
-            link: ui.link,
+    let runtime = client.link.runtime();
+    let server_ui = *runtime.server_ui();
+    let lost_view = runtime
+        .lost_box(now)
+        .map(|b| LostView::new(client.server.clone(), b.left, b.frac, b.dropped));
+    let join_view = if client.join_open() {
+        Some(client.join_screen_view(now))
+    } else {
+        None
+    };
+    let badge_view = if client.ui.link != 5 && !server_ui.is_off(Part::Badge) {
+        let ping = runtime.ping_ms().unwrap_or(0).min(i32::MAX as u64) as i32;
+        Some(BadgeView {
+            link: client.ui.link,
             server: client.server.clone(),
-            name: client.link.runtime().config.client.name.clone(),
+            name: runtime.config.client.name.clone(),
             reason: client.link_reason.clone(),
             ping,
             ver: String::new(),
             ver_warn: false,
-        };
-        ui.draw_badge(&mut hud, &badge);
-    }
-    if client.host.settings.fps {
-        ui.draw_fps(&mut hud, fps);
-    }
-    let resmon_state = client.link.runtime().resmon();
-    if resmon_state.on {
-        let in_server = client.link.runtime().player_id().is_some();
+        })
+    } else {
+        None
+    };
+    let chat_view = if !server_ui.is_off(Part::Chat) {
+        Some(client.chat.view(
+            &client.ui.settings,
+            runtime.server_chat(),
+            client.ui.chat.len(),
+        ))
+    } else {
+        None
+    };
+    let resmon_on = runtime.resmon().on;
+    let in_server = runtime.player_id().is_some();
+    let resmon_view = if resmon_on {
+        let resmon_state = runtime.resmon();
         let local_empty = resmon::local_empty(local_running);
         let server_empty = resmon::server_empty(in_server, resmon_state.srv_status, resmon_state.first_ask_at(), now);
-        let view = ResmonView {
+        Some(ResmonView {
             local: ResmonTable {
                 title: "THIS GAME",
                 unit: "ms/frame",
@@ -281,8 +284,28 @@ pub fn compose_client_scene(
                 empty: server_empty,
             },
             console_open: client.console.is_open(),
-        };
-        ui.draw_resmon(&mut hud, &view);
+        })
+    } else {
+        None
+    };
+    let ui = &mut client.ui;
+    if let Some(chat_view) = &chat_view {
+        ui.draw_chat(&mut hud, chat_view);
+    }
+    ui.draw_notices(&mut hud);
+    if client.host.settings.fps {
+        ui.draw_fps(&mut hud, fps);
+    }
+    if let Some(resmon_view) = &resmon_view {
+        ui.draw_resmon(&mut hud, resmon_view);
+    }
+    if let Some(lost) = &lost_view {
+        ui.draw_lost_box(&mut hud, lost);
+    }
+    if let Some(join) = &join_view {
+        ui.draw_join_screen(&mut hud, join);
+    } else if let Some(badge) = &badge_view {
+        ui.draw_badge(&mut hud, badge);
     }
     scene.extend_draw_list(&hud);
     if client.console.is_open() {
@@ -387,14 +410,7 @@ pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], lo
     let Ok(mut client) = app.client.lock() else {
         return;
     };
-    let hud_visible = client.console.is_open()
-        || client.chat.typing
-        || client.host.settings.fps
-        || client.link.runtime().resmon().on
-        || !client.ui.chat.is_empty()
-        || !client.ui.notices.is_empty()
-        || client.ui.link != 5;
-    if items.is_empty() && !hud_visible {
+    if items.is_empty() && !hud_visible(&client, now) {
         if let Ok(mut host) = app.present.lock() {
             host.hide();
         }
@@ -432,6 +448,20 @@ pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], lo
         return;
     };
     host.render(game, &scene);
+}
+
+fn hud_visible(client: &ClientShell, now: u64) -> bool {
+    let runtime = client.link.runtime();
+    let badge_visible = client.ui.link != 5 && !runtime.server_ui().is_off(Part::Badge);
+    client.console.is_open()
+        || client.chat.typing
+        || client.host.settings.fps
+        || runtime.resmon().on
+        || !client.ui.chat.is_empty()
+        || !client.ui.notices.is_empty()
+        || client.join_open()
+        || runtime.lost_box(now).is_some()
+        || badge_visible
 }
 
 #[cfg(test)]
@@ -867,5 +897,125 @@ mod tests {
         let count = lines.len();
         feed_logs(&mut console, &cursor);
         assert_eq!(console.line_count(), count);
+    }
+
+    fn scene_texts(scene: &vimp_present::Scene) -> Vec<&str> {
+        scene
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                vimp_present::Item::Text(run) => Some(run.text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn client_scene_draws_join_screen_and_suppresses_badge_until_it_closes() {
+        let viewport = Viewport::new(1600, 900, 1.0);
+        let mut client = ClientShell::offline(
+            RuntimeConfig::new("Ana"),
+            Box::new(ApproxMetrics),
+            Box::new(MemoryClipboard::default()),
+        );
+        client.server = "Vice Beach".into();
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, client.link.runtime().session());
+        assert!(client.link.runtime_mut().on_datagram(&welcome, 100));
+        assert!(client.update_join(100));
+        client.ui.set_link(1);
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 100);
+        let texts = scene_texts(&scene);
+        for expected in ["ENTERING WORLD", "Almost there...", "Handshake complete", "Vice Beach", "Ana"] {
+            assert!(texts.contains(&expected), "missing {expected:?} in {texts:?}");
+        }
+        assert!(!texts.contains(&"0 ms"), "{texts:?}");
+        assert!(hud_visible(&client, 100));
+
+        assert!(!client.update_join(900));
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 900);
+        let texts = scene_texts(&scene);
+        for expected in ["Vice Beach", "Ana", "0 ms"] {
+            assert!(texts.contains(&expected), "missing {expected:?} in {texts:?}");
+        }
+        assert!(!texts.contains(&"ENTERING WORLD"), "{texts:?}");
+        assert!(!texts.contains(&"Almost there..."), "{texts:?}");
+    }
+
+    #[test]
+    fn client_scene_draws_lost_box_and_refused_join_screen() {
+        let viewport = Viewport::new(1600, 900, 1.0);
+        let mut client = ClientShell::offline(
+            RuntimeConfig::new("Ana"),
+            Box::new(ApproxMetrics),
+            Box::new(MemoryClipboard::default()),
+        );
+        client.server = "Vice Beach".into();
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, client.link.runtime().session());
+        assert!(client.link.runtime_mut().on_datagram(&welcome, 100));
+        let _ = client.link.runtime_mut().tick(3100, None);
+        client.ui.set_link(1);
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 3100);
+        let texts = scene_texts(&scene);
+        for expected in ["CONNECTION LOST", "No answer from Vice Beach. Disconnecting in 15 s unless it comes back."] {
+            assert!(texts.contains(&expected), "missing {expected:?} in {texts:?}");
+        }
+        assert!(hud_visible(&client, 3100));
+
+        let _ = client.link.runtime_mut().tick(18100, None);
+        let scene = compose_client_scene(viewport, &[], &[], &mut client, 60, false, 18100);
+        let texts = scene_texts(&scene);
+        for expected in ["DISCONNECTED", "Vice Beach stopped answering. Join again from the launcher."] {
+            assert!(texts.contains(&expected), "missing {expected:?} in {texts:?}");
+        }
+
+        let mut refused = ClientShell::offline(
+            RuntimeConfig::new("Ana"),
+            Box::new(ApproxMetrics),
+            Box::new(MemoryClipboard::default()),
+        );
+        refused.server = "Vice Beach".into();
+        let refuse = vimp_proto::Msg::refuse_with_text("Update VI:MP", "This server runs a newer VI:MP.");
+        assert!(refused.link.runtime_mut().on_datagram(&refuse, 100));
+        assert!(refused.update_join(100));
+        refused.ui.set_link(3);
+        let scene = compose_client_scene(viewport, &[], &[], &mut refused, 60, false, 100);
+        let texts = scene_texts(&scene);
+        for expected in ["CONNECTION REFUSED", "This server runs a newer VI:MP."] {
+            assert!(texts.contains(&expected), "missing {expected:?} in {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t.starts_with("Refused:")), "{texts:?}");
+    }
+
+    #[test]
+    fn hud_stays_hidden_offline_and_shows_for_join_lost_and_badge() {
+        let mut client = ClientShell::offline(
+            RuntimeConfig::new("Ana"),
+            Box::new(ApproxMetrics),
+            Box::new(MemoryClipboard::default()),
+        );
+        client.ui.set_link(5);
+        assert!(!hud_visible(&client, 0));
+        client.ui.set_link(1);
+        assert!(hud_visible(&client, 0));
+        client.ui.set_link(5);
+        assert!(!hud_visible(&client, 0));
+        client.server = "Vice Beach".into();
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, client.link.runtime().session());
+        assert!(client.link.runtime_mut().on_datagram(&welcome, 100));
+        let _ = client.link.runtime_mut().tick(3100, None);
+        assert!(client.link.runtime().lost_box(3100).is_some());
+        assert!(hud_visible(&client, 3100));
+
+        let mut joining = ClientShell::offline(
+            RuntimeConfig::new("Ana"),
+            Box::new(ApproxMetrics),
+            Box::new(MemoryClipboard::default()),
+        );
+        joining.ui.set_link(5);
+        assert!(!hud_visible(&joining, 0));
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, joining.link.runtime().session());
+        assert!(joining.link.runtime_mut().on_datagram(&welcome, 100));
+        assert!(joining.update_join(100));
+        assert!(hud_visible(&joining, 100));
     }
 }

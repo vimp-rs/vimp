@@ -5,6 +5,7 @@ use vimp_proto::{blob, Item, Pose};
 use vimp_wire::FEATURE_GAMEPLAY_V3;
 
 use crate::chatcmd::{self, ServerChat};
+use crate::netlost::{LostBox, Out as NetLostOut, Watch};
 use crate::resmon::ResmonState;
 use crate::roster;
 use crate::serverui::{self, Off};
@@ -37,6 +38,20 @@ pub enum RuntimeEvent {
     ResmonAnswer { status: u8 },
     ResmonUnreadable { bytes: usize },
     Devtools { allowed: bool },
+    NetLostShown { after_s: u64, countdown_s: u64 },
+    NetLostBack,
+    NetLostDropped { silent_s: u64 },
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JoinProgress {
+    pub busy: bool,
+    pub bytes: u64,
+    pub file_count: usize,
+    pub resource_count: usize,
+    pub started_count: usize,
+    pub current: String,
+    pub log: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +60,8 @@ pub struct RuntimeConfig {
     pub move_rate_hz: u16,
     pub interpolation_delay_ms: u32,
     pub remote_timeout_ms: u64,
+    pub conn_lost_after_ms: u64,
+    pub conn_lost_countdown_ms: u64,
 }
 
 impl RuntimeConfig {
@@ -54,6 +71,8 @@ impl RuntimeConfig {
             move_rate_hz: 20,
             interpolation_delay_ms: 100,
             remote_timeout_ms: 5000,
+            conn_lost_after_ms: 3000,
+            conn_lost_countdown_ms: 15000,
         }
     }
 }
@@ -72,6 +91,10 @@ pub struct ClientRuntime {
     last_move_at: Option<u64>,
     last_state: ConnectionState,
     last_player: Option<u16>,
+    last_heard: u64,
+    ever_joined: bool,
+    lost: Watch,
+    lost_at: u64,
     events: Vec<RuntimeEvent>,
     moves_sent: u64,
 }
@@ -81,7 +104,7 @@ fn state_of(net: &ClientCore) -> ConnectionState {
         if let Some(reason) = &v3.refused {
             return ConnectionState::Refused { reason: reason.clone(), detail: None };
         }
-        if v3.closed {
+        if v3.closed || net.is_closed() {
             return ConnectionState::Closed;
         }
         return ConnectionState::Connected(Protocol::V3);
@@ -90,10 +113,11 @@ fn state_of(net: &ClientCore) -> ConnectionState {
         Phase::Probing => ConnectionState::Probing,
         Phase::V3 => ConnectionState::Connected(Protocol::V3),
         Phase::Legacy => match net.legacy() {
-            Some(legacy) if legacy.id.is_some() => ConnectionState::Connected(Protocol::Legacy),
             Some(legacy) if legacy.refused.is_some() => {
                 ConnectionState::Refused { reason: legacy.refused.clone().unwrap_or_default(), detail: None }
             }
+            Some(legacy) if legacy.id.is_some() && !net.is_closed() => ConnectionState::Connected(Protocol::Legacy),
+            Some(_) if net.is_closed() => ConnectionState::Closed,
             _ => ConnectionState::Probing,
         },
         Phase::Refused => match net.refusal() {
@@ -124,6 +148,10 @@ impl ClientRuntime {
             last_move_at: None,
             last_state,
             last_player: None,
+            last_heard: 0,
+            ever_joined: false,
+            lost: Watch::default(),
+            lost_at: 0,
             events: Vec::new(),
             moves_sent: 0,
         }
@@ -146,10 +174,17 @@ impl ClientRuntime {
     }
 
     pub fn player_id(&self) -> Option<u16> {
-        self.net.player_id()
+        if self.net.is_closed() {
+            None
+        } else {
+            self.net.player_id()
+        }
     }
 
     pub fn protocol(&self) -> Option<Protocol> {
+        if self.net.is_closed() {
+            return None;
+        }
         if self.net.is_v3() {
             Some(Protocol::V3)
         } else if self.net.is_legacy() && self.net.player_id().is_some() {
@@ -165,6 +200,40 @@ impl ClientRuntime {
 
     pub fn refusal(&self) -> Option<(&str, Option<&str>)> {
         self.net.refusal()
+    }
+
+    pub fn connecting(&self) -> Option<&str> {
+        let legacy = self.net.legacy()?;
+        if legacy.id.is_some() {
+            return None;
+        }
+        legacy.connecting.as_deref()
+    }
+
+    pub fn last_pong(&self) -> Option<u64> {
+        if let Some(v3) = self.net.v3() {
+            v3.last_pong
+        } else if let Some(legacy) = self.net.legacy() {
+            legacy.last_pong
+        } else {
+            None
+        }
+    }
+
+    pub fn last_heard(&self) -> u64 {
+        self.last_heard
+    }
+
+    pub fn ever_joined(&self) -> bool {
+        self.ever_joined
+    }
+
+    pub fn connection_lost(&self) -> &Watch {
+        &self.lost
+    }
+
+    pub fn lost_box(&self, now: u64) -> Option<LostBox> {
+        self.lost.box_state(now, self.config.conn_lost_countdown_ms, self.lost_at)
     }
 
     pub fn ping_ms(&self) -> Option<u64> {
@@ -232,6 +301,9 @@ impl ClientRuntime {
     }
 
     pub fn send_blob(&mut self, kind: u8, body: &[u8]) -> Result<(), SendError> {
+        if self.net.is_closed() {
+            return Err(SendError::NotConnected);
+        }
         if let Some(v3) = self.net.v3_mut() {
             if v3.closed {
                 return Err(SendError::NotConnected);
@@ -273,7 +345,7 @@ impl ClientRuntime {
 
     fn sync_state(&mut self) {
         let state = state_of(&self.net);
-        let player = self.net.player_id();
+        let player = if self.net.is_closed() { None } else { self.net.player_id() };
         if state == self.last_state && player == self.last_player {
             return;
         }
@@ -284,16 +356,23 @@ impl ClientRuntime {
         if changed_state {
             match &state {
                 ConnectionState::Connected(protocol) => {
+                    self.ever_joined = true;
                     self.events.push(RuntimeEvent::Connected {
                         protocol: *protocol,
                         player_id: player.unwrap_or(0),
                     });
                 }
                 ConnectionState::Refused { reason, detail } => {
+                    self.ever_joined = false;
                     self.events.push(RuntimeEvent::Refused { reason: reason.clone(), detail: detail.clone() });
                 }
-                ConnectionState::Closed => self.events.push(RuntimeEvent::Closed),
-                ConnectionState::Probing => {}
+                ConnectionState::Closed => {
+                    self.ever_joined = false;
+                    self.events.push(RuntimeEvent::Closed);
+                }
+                ConnectionState::Probing => {
+                    self.ever_joined = false;
+                }
             }
         } else if connected {
             if let ConnectionState::Connected(protocol) = state {
@@ -304,6 +383,57 @@ impl ClientRuntime {
         self.last_player = player;
         if connected && (!was_connected || changed_state || player_changed) {
             self.on_connected();
+        }
+    }
+
+    fn clear_session(&mut self) {
+        self.world.clear();
+        self.blob_asm = blob::Asm::default();
+        self.roster.clear();
+        self.roster_on = false;
+        self.convars.clear();
+        let had_ui = self.server_ui != Off::default();
+        self.server_ui = Off::default();
+        self.resmon.reset_server();
+        self.resmon.mine.clear();
+        if had_ui {
+            self.events.push(RuntimeEvent::ServerUiChanged { off: Off::default() });
+        }
+    }
+
+    fn step_netlost(&mut self, now: u64, out: &mut Vec<Vec<u8>>) {
+        if self.net.is_closed() {
+            return;
+        }
+        let after = self.config.conn_lost_after_ms;
+        let count = self.config.conn_lost_countdown_ms;
+        let was_lost = self.lost.lost_since != 0;
+        match self.lost.step(now, self.last_heard, self.ever_joined, after, count) {
+            NetLostOut::Nothing => {}
+            NetLostOut::Show => {
+                if !was_lost {
+                    self.events.push(RuntimeEvent::NetLostShown { after_s: after / 1000, countdown_s: count / 1000 });
+                }
+            }
+            NetLostOut::Back => {
+                self.events.push(RuntimeEvent::NetLostBack);
+            }
+            NetLostOut::Disconnect => {
+                let silent_s = if self.last_heard == 0 || now < self.last_heard {
+                    0
+                } else {
+                    (now - self.last_heard) / 1000
+                };
+                let bye = self.net.bye();
+                if !bye.is_empty() {
+                    out.push(bye);
+                }
+                self.lost_at = now;
+                self.ever_joined = false;
+                self.clear_session();
+                self.events.push(RuntimeEvent::NetLostDropped { silent_s });
+                self.sync_state();
+            }
         }
     }
 
@@ -373,19 +503,22 @@ impl ClientRuntime {
     }
 
     pub fn tick(&mut self, now: u64, local_pose: Option<&Pose>) -> Vec<Vec<u8>> {
-        if let (Some(id), Some(pose)) = (self.net.player_id(), local_pose) {
-            let interval = (1000 / u64::from(self.config.move_rate_hz.max(1))).max(1);
-            let due = self.last_move_at.is_none_or(|last| now.saturating_sub(last) >= interval);
-            if due && self.net.queue_move(id, pose, now).is_ok() {
-                self.last_move_at = Some(now);
-                self.moves_sent += 1;
+        if !self.net.is_closed() {
+            if let (Some(id), Some(pose)) = (self.net.player_id(), local_pose) {
+                let interval = (1000 / u64::from(self.config.move_rate_hz.max(1))).max(1);
+                let due = self.last_move_at.is_none_or(|last| now.saturating_sub(last) >= interval);
+                if due && self.net.queue_move(id, pose, now).is_ok() {
+                    self.last_move_at = Some(now);
+                    self.moves_sent += 1;
+                }
+            }
+            if self.net.player_id().is_some() && self.resmon.step(now) {
+                let _ = self.send_blob(blob::KIND_RESMON_ASK, &[]);
             }
         }
-        if self.net.player_id().is_some() && self.resmon.step(now) {
-            let _ = self.send_blob(blob::KIND_RESMON_ASK, &[]);
-        }
-        let out = self.net.tick(now);
+        let mut out = self.net.tick(now);
         self.sync_state();
+        self.step_netlost(now, &mut out);
         out
     }
 
@@ -393,6 +526,7 @@ impl ClientRuntime {
         if !self.net.on_datagram(datagram, now) {
             return false;
         }
+        self.last_heard = now;
         if self.net.is_v3() {
             for entry in self.net.take_v3_snapshot_entries() {
                 self.world.apply_entry(entry, now);

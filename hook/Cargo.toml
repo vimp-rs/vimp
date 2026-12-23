@@ -13,6 +13,9 @@ vimp-client = { path = "../runtime" }
 vimp-present = { path = "../present" }
 vimp-ui = { path = "../ui" }
 
+[dev-dependencies]
+vimp-proto = { path = "../proto" }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
