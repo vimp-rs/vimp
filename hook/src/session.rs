@@ -20,7 +20,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
-use vimp_client::{ChatKey, ChatMods, ClientOptions, HostEnv, RuntimeConfig};
+use vimp_client::{ChatKey, ChatMods, ClientOptions, HostEnv, Profiler, RuntimeConfig};
 use vimp_present::{Mods, TextMetrics};
 use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -79,6 +79,7 @@ impl Default for TickGate {
 pub struct App {
     pub invoker: Mutex<Invoker>,
     pub pause: Mutex<crate::pause::Keeper>,
+    pub profiler: Mutex<Profiler>,
     pub scripts: ScriptRegistry,
     pub overlay: Mutex<OverlayState>,
     pub block: BlockState,
@@ -118,6 +119,7 @@ pub fn app() -> &'static App {
         App {
             invoker: Mutex::new(Invoker::new(None)),
             pause: Mutex::new(crate::pause::Keeper::default()),
+            profiler: Mutex::new(Profiler::new()),
             scripts: ScriptRegistry::new(),
             overlay: Mutex::new(OverlayState::new()),
             block: BlockState::new(),
@@ -420,12 +422,21 @@ fn tick_guarded(info: TickInfo) {
     let pass_edges;
     {
         let mut client = app.client.lock().unwrap();
+        let running: Vec<String> = client
+            .link
+            .runtime()
+            .resources()
+            .running()
+            .keys()
+            .cloned()
+            .collect();
         let mut env = GameEnv::new(
             client.server.clone(),
             app.fps.load(Ordering::Relaxed) as i32,
             &app.invoker,
         )
-        .with_pause(&app.pause);
+        .with_pause(&app.pause)
+        .with_profiler(&app.profiler, running);
         {
             let my_id = client
                 .link
@@ -454,6 +465,11 @@ fn tick_guarded(info: TickInfo) {
         }
         let outcome = client.step(now, &mut env);
         quit |= outcome.quit;
+        if let Ok(mut profiler) = app.profiler.lock() {
+            for line in profiler.tick() {
+                client.console.output(&line);
+            }
+        }
         for edge in &edges {
             if edge.down {
                 client.handle_list_key(edge.vk, &env);

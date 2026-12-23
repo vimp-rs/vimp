@@ -1,7 +1,9 @@
 use std::cell::RefCell;
+use std::path::Path;
 use std::sync::Mutex;
 
-use vimp_client::{HostEnv, PlayerState};
+use vimp_client::profiler::profile_dir;
+use vimp_client::{HostEnv, PlayerState, Profiler};
 use vimp_ui::{Cam, Projection};
 
 use crate::api::{Entity, PLAYER_PED_ID};
@@ -88,11 +90,40 @@ struct TickCache {
     world_ready: Option<bool>,
 }
 
+fn open_page(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let file: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        std::thread::spawn(move || unsafe {
+            let _ = ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
 pub struct GameEnv<'a> {
     server: String,
     fps: i32,
     invoker: &'a Mutex<Invoker>,
     pause: Option<&'a Mutex<Keeper>>,
+    profiler: Option<&'a Mutex<Profiler>>,
+    running: Vec<String>,
     cache: RefCell<TickCache>,
 }
 
@@ -103,12 +134,20 @@ impl<'a> GameEnv<'a> {
             fps,
             invoker,
             pause: None,
+            profiler: None,
+            running: Vec::new(),
             cache: RefCell::new(TickCache::default()),
         }
     }
 
     pub fn with_pause(mut self, pause: &'a Mutex<Keeper>) -> Self {
         self.pause = Some(pause);
+        self
+    }
+
+    pub fn with_profiler(mut self, profiler: &'a Mutex<Profiler>, running: Vec<String>) -> Self {
+        self.profiler = Some(profiler);
+        self.running = running;
         self
     }
 
@@ -316,6 +355,21 @@ impl HostEnv for GameEnv<'_> {
 
     fn set_clipboard(&mut self, text: &str) -> bool {
         vimp_present::set_clipboard_text(text)
+    }
+
+    fn profiler(&mut self, args: &[String]) -> Vec<String> {
+        let Some(profiler) = self.profiler else {
+            return Vec::new();
+        };
+        let Ok(mut profiler) = profiler.lock() else {
+            return Vec::new();
+        };
+        let dir = profile_dir().unwrap_or_default();
+        let lines = profiler.command(args, &dir, &self.running);
+        if let Some(path) = profiler.take_pending_open() {
+            open_page(&path);
+        }
+        lines
     }
 }
 
@@ -709,5 +763,35 @@ mod tests {
             Some(PlayerState { pos: [0.0, 0.0, 0.0], heading_rad: 0.0, alive: true })
         );
         assert_eq!(env.local_health(), Some(83));
+    }
+
+    #[test]
+    fn profiler_provider_runs_commands_against_shared_recorder() {
+        let invoker = Mutex::new(Invoker::new(None));
+        let profiler = Mutex::new(Profiler::new());
+        let mut env = GameEnv::new("Vice".to_string(), 60, &invoker)
+            .with_profiler(&profiler, vec!["chat".to_string()]);
+        let args = |line: &str| {
+            line.split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            env.profiler(&args("profiler resource nope 2")),
+            ["no resource nope runs here"]
+        );
+        assert_eq!(
+            env.profiler(&args("profiler record 2")),
+            ["Started recording 2 frames"]
+        );
+        assert!(profiler.lock().unwrap().on());
+        assert_eq!(
+            env.profiler(&args("profiler status")),
+            ["Recording: Yes (2 frames left)", "Buffer: 0 events over 0 frames"]
+        );
+        assert_eq!(
+            env.profiler(&args("profiler record stop")),
+            ["Stopped the recording: profiler view, or profiler save <name>"]
+        );
     }
 }

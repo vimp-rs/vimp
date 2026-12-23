@@ -4,6 +4,7 @@ pub mod config;
 pub mod host;
 pub mod netlost;
 pub mod playback;
+pub mod profiler;
 pub mod resmon;
 pub mod resources;
 pub mod roster;
@@ -24,6 +25,7 @@ pub use host::{
 };
 pub use netlost::{LostBox, Out as NetLostOut, Watch as NetLostWatch, DROPPED_SHOW_MS};
 pub use playback::{tdiff, PoseTimeline};
+pub use profiler::{profile_dir, Profiler, Recorder};
 pub use resmon::{
     local_empty, mem_text, ms_text, read_resmon, server_empty, sort_rows, summarize, ResmonState, Row, TableSummary,
 };
