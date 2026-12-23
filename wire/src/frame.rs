@@ -20,6 +20,12 @@ pub enum Kind {
     Info = 9,
     InfoReply = 10,
     Refuse = 11,
+    Reliable = 12,
+    VoiceState = 13,
+    Voice = 14,
+    VoiceFrom = 15,
+    VoiceAck = 16,
+    GlobalBlips = 17,
 }
 
 impl Kind {
@@ -36,6 +42,12 @@ impl Kind {
             9 => Ok(Kind::Info),
             10 => Ok(Kind::InfoReply),
             11 => Ok(Kind::Refuse),
+            12 => Ok(Kind::Reliable),
+            13 => Ok(Kind::VoiceState),
+            14 => Ok(Kind::Voice),
+            15 => Ok(Kind::VoiceFrom),
+            16 => Ok(Kind::VoiceAck),
+            17 => Ok(Kind::GlobalBlips),
             other => Err(WireError::UnknownKind(other)),
         }
     }

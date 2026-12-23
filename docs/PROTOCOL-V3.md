@@ -34,6 +34,14 @@ Kinds:
 | 9 | `Info` | client to server |
 | 10 | `InfoReply` | server to client |
 | 11 | `Refuse` | server to client |
+| 12 | `Reliable` | both |
+| 13 | `VoiceState` | client to server |
+| 14 | `Voice` | client to server |
+| 15 | `VoiceFrom` | server to client |
+| 16 | `VoiceAck` | server to client |
+| 17 | `GlobalBlips` | server to client |
+
+Kinds 12..17 are the gameplay channel and require the negotiated `FEATURE_GAMEPLAY_V3` bit; a peer that did not negotiate it rejects those frames and the server does not send them to that player.
 
 A payload with trailing bytes, an unknown kind, a wrong kind for the decoded message, or a size over the datagram budget is rejected.
 
@@ -53,6 +61,38 @@ Strings are length-prefixed UTF-8: `str_u8` is a `u8` byte length followed by th
 | `Info` | `u64 client_ms` |
 | `InfoReply` | `u64 client_ms`, `u8 players`, `u8 max_players`, `u16 version`, `str_u8 name` (max 128 bytes) |
 | `Refuse` | `str_u16 reason` (max 512 bytes) |
+| `Reliable` | `u32 ack_upto`, `u32 ack_mask`, `u8 count` (1..255), `count` x (`u32 seq`, `Item`) |
+| `VoiceState` | `i32 channel`, `u8 count` (0..64), `count` x `i32 listen_channel` |
+| `Voice` | `u16 seq`, `u8 flags`, `f32 range` (finite), `u8 n_channels` (0..64), `n_channels` x `i32`, `u8 n_players` (0..64), `n_players` x `u16`, `u8 len` (0..200), `len` bytes |
+| `VoiceFrom` | `u16 from`, `u16 seq`, `f32 range` (finite), `u8 len` (0..200), `len` bytes |
+| `VoiceAck` | `u16 seq`, `u16 heard_by`, `u8 flags` |
+| `GlobalBlips` | `u32 seq`, `u8 part`, `u8 parts` (`parts != 0`, `part < parts`), `u8 count` (0..32), `count` x (`u16 net`, 3 x `f32` position, finite) |
+
+### Reliable items and `Item`
+
+Reliable delivery uses the same sequencing, windowing, retransmission and acknowledgement rules as the legacy `RelSend`/`RelRecv` layer, carried in `Reliable` frames. Sequence numbers start at 1 in each direction. `ack_upto` is the highest in-order sequence received and `ack_mask` reports the next 32 sequence numbers after `ack_upto + 1`: bit `i` acknowledges sequence `ack_upto + 2 + i`. An `Ack` frame clears or piggybacks the same pair. A `Reliable` frame must carry at least one item; trailing items are reassembled in sequence order, and duplicates are ignored.
+
+Each item starts with a `u8` tag:
+
+| Tag | Item | Layout | Encoded size |
+| --- | --- | --- | --- |
+| 1 | `Entity` | `u16 net`, `u16 owner`, `u8 kind`, `u16 local` | 8 |
+| 2 | `PlayerBaseline` | `u16 net`, `u32 time`, `Pose` | 32 |
+| 3 | `Gone` | `u16 net` | 3 |
+| 4 | `Node` | `u16 net`, `u8 node`, `u16 version`, `u8 len`, `len` bytes | 7 + len |
+| 5 | `Event` | `u16 net`, `u32 time`, `u8 event`, `u8 len`, `len` bytes | 9 + len |
+| 6 | `Claim` | `u16 local`, `u8 kind` | 4 |
+| 7 | `Blob` | `u8 kind`, `u8 more` (0 or 1), `u8 len`, `len` bytes | 4 + len |
+
+`len` is at most 200 bytes and an item with a larger length, an invalid tag, a non-finite pose, or a `more` byte other than 0 or 1 is rejected. `Blob` pieces of one body carry the same `kind` and `more = 1` on every piece but the last. Legacy `PlayerBaseline` and v3 `PlayerBaseline` convert both ways; the heading is converted from degrees to radians on the way in and back on the way out, and the legacy spin tail is not part of the v3 `Pose`.
+
+### Voice and global blips
+
+`VoiceState` sets the speaker's current channel and the set of channels they listen to; channel 0 is ignored by the server. `Voice` sends a voice payload addressed to explicit channels and/or player ids, optionally limited by `range` when the proximity flag is set; the server clamps range to its configured maximum, applies per-second rate limits and mute handling, and routes the payload as `VoiceFrom` to recipients. `VoiceAck` reports the last sequence the server accepted and how many recipients it went to, with `flags` carrying the same bits as the legacy acknowledgement (including the muted flag).
+
+`GlobalBlips` is the server's periodic player position broadcast. A snapshot larger than 32 players is split into `parts` frames with `part` indexing them; positions are ordinary world coordinates.
+
+`NET_TOKEN` is not negotiated for v3 gameplay peers and v3 frames are never token-wrapped.
 
 ### Pose
 
@@ -85,8 +125,9 @@ Each entry is `31` bytes (`2 + 4 + 25`). The datagram budget allows at most `38`
 | --- | --- | --- |
 | 0 | `FEATURE_QUANTIZED_POSE` | peer accepts the quantized `Pose` encoding |
 | 1 | `FEATURE_SNAPSHOT_V3` | peer accepts v3 `Snapshot` frames |
+| 2 | `FEATURE_GAMEPLAY_V3` | peer accepts reliable items, voice frames and global blip frames |
 
-Negotiated features are always `client_features & server_features & KNOWN_FEATURES`. Unknown bits are ignored. Zero shared features is valid: the base frame set still works.
+Negotiated features are always `client_features & server_features & KNOWN_FEATURES`. Unknown bits are ignored. Zero shared features is valid: the base frame set still works. Without bit 2 a v3 player still receives `Snapshot` frames but no gameplay frames, and `Reliable`/`VoiceState`/`Voice` frames from it are ignored.
 
 ## Dual-stack handshake
 
@@ -109,7 +150,8 @@ Refusals are understood in both formats: v3 `Refuse` frames and legacy `VM` `REF
 - `wire::frame`: magic, header, kind, datagram limits
 - `wire::codec`: checked little-endian reader/writer
 - `wire::pose`: quantized pose
-- `wire::messages`: fixed-layout messages
+- `wire::item`: v3 reliable item codec and legacy conversion
+- `wire::messages`: fixed-layout messages, reliable/voice/global-blip frames
 - `wire::snapshot`: zero-copy snapshot view and encoder
 - `wire::legacy`: legacy v2 helpers, `V3WIRE` extension, wire classification
 - `wire::handshake`: client probe/reply handling and server hello inspection/accept encoding

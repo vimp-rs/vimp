@@ -154,6 +154,7 @@ fn v3_move_reaches_other_v3_player_in_v3_snapshot() {
                     }
                 }
             }
+            Kind::Reliable => {}
             other => panic!("unexpected v3 frame to {to}: {other:?}"),
         }
     }

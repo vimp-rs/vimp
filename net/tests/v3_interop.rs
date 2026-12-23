@@ -67,10 +67,13 @@ fn new_client_and_new_server_negotiate_v3_and_relay_snapshots() {
     let mut b_got_snapshot = false;
     for (to, datagram) in server.take_out() {
         assert_eq!(vimp_wire::legacy::WireKind::classify(&datagram), Some(vimp_wire::legacy::WireKind::V3));
-        assert_eq!(Frame::parse(&datagram).unwrap().kind, Kind::Snapshot);
+        let kind = Frame::parse(&datagram).unwrap().kind;
+        assert!(matches!(kind, Kind::Snapshot | Kind::Reliable), "unexpected v3 frame {kind:?}");
         if to == at_b {
             assert!(b.on_datagram(&datagram, 51));
-            b_got_snapshot = true;
+            if kind == Kind::Snapshot {
+                b_got_snapshot = true;
+            }
         } else if to == at_a {
             assert!(a.on_datagram(&datagram, 51));
         } else {
@@ -78,6 +81,8 @@ fn new_client_and_new_server_negotiate_v3_and_relay_snapshots() {
         }
     }
     assert!(b_got_snapshot);
+    let items = b.take_v3_items();
+    assert!(items.iter().any(|item| matches!(item, vimp_proto::Item::Entity { net, .. } if *net == id_a)));
     let v3b = b.v3().unwrap();
     assert_eq!(v3b.snapshots_received, 1);
     let entry = v3b.remotes.get(&id_a).expect("B sees A in a v3 snapshot");

@@ -63,8 +63,10 @@ use vimp_proto::{
 };
 use vimp_wire::handshake::{encode_accept, server_inspect_hello, HelloKind};
 use vimp_wire::{
-    Ack as V3Ack, Bye as V3Bye, Frame as V3Frame, Info as V3Info, InfoReply as V3InfoReply, Kind as V3Kind, Move as V3Move,
-    Ping as V3Ping, Pong as V3Pong, SnapshotEntry as V3SnapshotEntry,
+    Ack as V3Ack, Bye as V3Bye, Frame as V3Frame, GlobalBlips as V3GlobalBlips, Info as V3Info, InfoReply as V3InfoReply,
+    Item as V3Item, Kind as V3Kind, Move as V3Move, Ping as V3Ping, Pong as V3Pong, Refuse as V3Refuse,
+    Reliable as V3Reliable, SnapshotEntry as V3SnapshotEntry, Voice as V3Voice, VoiceAck as V3VoiceAck,
+    VoiceFrom as V3VoiceFrom, VoiceState as V3VoiceState, FEATURE_GAMEPLAY_V3,
 };
 
 pub const TICK_HZ: u16 = DEFAULT_TICK_HZ;
@@ -429,6 +431,10 @@ impl WireProtocol {
     fn is_v3(self) -> bool {
         matches!(self, WireProtocol::V3 { .. })
     }
+
+    fn gameplay(self) -> bool {
+        matches!(self, WireProtocol::V3 { features } if features & FEATURE_GAMEPLAY_V3 != 0)
+    }
 }
 
 struct Player {
@@ -612,6 +618,37 @@ impl Player {
         let speed = distance * 1000.0 / elapsed_ms as f64;
         (speed.is_finite() && speed > max_speed).then_some((speed, from, pos))
     }
+}
+
+fn v3_reliable_frames(p: &mut Player, now: u64, max_dgram: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if p.tx.has_work(now) {
+        let (upto, mask) = p.rx.ack_pair();
+        let batches = p.tx.due_batches(now, 64, max_dgram.saturating_sub(3), upto, mask);
+        if !batches.is_empty() {
+            p.rx.clear_ack_due();
+            for m in batches {
+                if let Msg::RelBatch { ack_upto, ack_mask, items } = m {
+                    let msg = V3Reliable {
+                        ack_upto,
+                        ack_mask,
+                        items: items.into_iter().map(|(seq, it)| (seq, V3Item::from_legacy(&it))).collect(),
+                    };
+                    let mut buf = Vec::new();
+                    if msg.encode(&mut buf).is_ok() {
+                        out.push(buf);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Msg::Ack { upto, mask }) = p.rx.take_ack() {
+        let mut buf = Vec::with_capacity(12);
+        if (V3Ack { upto, mask }).encode(&mut buf).is_ok() {
+            out.push(buf);
+        }
+    }
+    out
 }
 
 /// Why the server removed an entity: the `reason` scripts get with entityRemoved (docs/SERVER-API.md).
@@ -1550,9 +1587,18 @@ impl Core {
             return self.refuse_connecting(id, full);
         }
         let Some(p) = self.players.get(&id) else { return false };
-        let (to, session) = (p.addr, p.session);
+        let (to, session, is_v3) = (p.addr, p.session, p.wire.is_v3());
         let refuse = Msg::refuse_with_text(short, full);
-        self.out.push((to, refuse.clone()));
+        if is_v3 {
+            let text = if full.trim().is_empty() { short } else { full };
+            let text = vimp_proto::clip_to(text, vimp_wire::messages::MAX_REFUSE);
+            let mut buf = Vec::new();
+            if (V3Refuse { reason: text }).encode(&mut buf).is_ok() {
+                self.out.push((to, buf));
+            }
+        } else {
+            self.out.push((to, refuse.clone()));
+        }
         self.kicked.insert(to, Kicked { session, refuse, until: self.now + KICKED_MEMORY_MS });
         self.drop_player(id, why);
         true
@@ -2250,11 +2296,10 @@ impl Core {
                 self.apply_move(id, m.net, m.seq, m.time, m.pose.to_legacy(), None, now);
             }
             V3Kind::Ack => {
-                if V3Ack::decode_frame(frame).is_err() {
-                    return;
-                }
+                let Ok(ack) = V3Ack::decode_frame(frame) else { return };
                 if let Some(p) = self.players.get_mut(&id) {
                     p.last_seen.touch(now);
+                    p.tx.on_ack_at(ack.upto, ack.mask, now);
                 }
             }
             V3Kind::Bye => {
@@ -2284,7 +2329,45 @@ impl Core {
                     self.out.push((from, out));
                 }
             }
+            V3Kind::Reliable => {
+                let Ok(rel) = V3Reliable::decode_frame(frame) else { return };
+                let mut ready = Vec::new();
+                let Some(p) = self.players.get_mut(&id) else { return };
+                if !p.wire.gameplay() {
+                    return;
+                }
+                p.last_seen.touch(now);
+                p.tx.on_ack_at(rel.ack_upto, rel.ack_mask, now);
+                for (seq, item) in &rel.items {
+                    ready.extend(p.rx.on_rel(*seq, item.to_legacy()));
+                }
+                for it in ready {
+                    self.on_item(id, it);
+                }
+            }
+            V3Kind::VoiceState => {
+                let Ok(state) = V3VoiceState::decode_frame(frame) else { return };
+                let Some(p) = self.players.get_mut(&id) else { return };
+                if !p.wire.gameplay() {
+                    return;
+                }
+                p.last_seen.touch(now);
+                p.voice_channel = state.channel;
+                p.voice_listens = state.listens.into_iter().filter(|&c| c != 0).collect();
+            }
+            V3Kind::Voice => {
+                let Ok(v) = V3Voice::decode_frame(frame) else { return };
+                let Some(p) = self.players.get_mut(&id) else { return };
+                if !p.wire.gameplay() {
+                    return;
+                }
+                p.last_seen.touch(now);
+                self.voice(id, now, v.seq, v.flags, v.range, &v.channels, &v.players, v.data);
+            }
             _ => {}
+        }
+        if self.cfg.relay_instant {
+            self.flush_reliable(now, Some(id));
         }
     }
 
@@ -2519,11 +2602,11 @@ impl Core {
             self.global_blips_sent_at = None;
             return;
         }
-        let recipients: Vec<(u16, SocketAddr, u32)> = self
+        let recipients: Vec<(u16, SocketAddr, u32, bool)> = self
             .players
             .iter()
             .filter(|(_, p)| p.global_blips)
-            .map(|(&id, p)| (id, p.addr, p.session_token))
+            .map(|(&id, p)| (id, p.addr, p.session_token, p.wire.is_v3()))
             .collect();
         if recipients.is_empty() || self.global_blips_sent_at.is_some_and(|last| now.saturating_sub(last) < EVERY_MS) {
             return;
@@ -2547,9 +2630,24 @@ impl Core {
             })
             .take(vimp_proto::GLOBAL_BLIPS_MAX_PLAYERS)
             .collect();
-        for (recipient, addr, token) in recipients {
+        for (recipient, addr, token, is_v3) in recipients {
             let visible: Vec<_> = positions.iter().copied().filter(|(id, _)| *id != recipient).collect();
             let parts = visible.len().div_ceil(vimp_proto::GLOBAL_BLIPS_PER_PACKET).max(1) as u8;
+            if is_v3 {
+                for (part, players) in visible.chunks(vimp_proto::GLOBAL_BLIPS_PER_PACKET).enumerate() {
+                    let mut buf = Vec::new();
+                    if (V3GlobalBlips { seq, part: part as u8, parts, players: players.to_vec() }).encode(&mut buf).is_ok() {
+                        self.out.push((addr, buf));
+                    }
+                }
+                if visible.is_empty() {
+                    let mut buf = Vec::new();
+                    if (V3GlobalBlips { seq, part: 0, parts: 1, players: Vec::new() }).encode(&mut buf).is_ok() {
+                        self.out.push((addr, buf));
+                    }
+                }
+                continue;
+            }
             for (part, players) in visible.chunks(vimp_proto::GLOBAL_BLIPS_PER_PACKET).enumerate() {
                 let dgram = Msg::GlobalBlips { seq, part: part as u8, parts, players: players.to_vec() }.encode();
                 self.send_player_raw(addr, token, dgram);
@@ -2637,17 +2735,22 @@ impl Core {
     /// and its sender gets its ack now (its resend wait follows the round trip it measures).
     fn flush_reliable(&mut self, now: u64, from: Option<u16>) {
         let max_dgram = self.cfg.max_dgram_bytes.clamp(512, vimp_proto::SNAPSHOT_MAX_BYTES);
-        let mut sends: Vec<(SocketAddr, u32, Vec<u8>)> = Vec::new();
+        let mut sends: Vec<(SocketAddr, u32, bool, Vec<u8>)> = Vec::new();
         for (&i, p) in self.players.iter_mut() {
             if p.wire.is_v3() {
+                if !p.wire.gameplay() {
+                    continue;
+                }
+                for d in v3_reliable_frames(p, now, max_dgram) {
+                    sends.push((p.addr, 0, true, d));
+                }
                 continue;
             }
             let tok = p.session_token;
-            // Nothing queued and nothing due for this one (a comparison): skip it, but for the ack it owes the sender.
             if !p.tx.has_work(now) {
                 if Some(i) == from {
                     if let Some(a) = p.rx.take_ack() {
-                        sends.push((p.addr, tok, a.encode()));
+                        sends.push((p.addr, tok, false, a.encode()));
                     }
                 }
                 continue;
@@ -2658,22 +2761,26 @@ impl Core {
                 if !batches.is_empty() {
                     p.rx.clear_ack_due();
                     for m in batches {
-                        sends.push((p.addr, tok, m.encode()));
+                        sends.push((p.addr, tok, false, m.encode()));
                     }
                 }
             } else {
                 for m in p.tx.due(now, 64) {
-                    sends.push((p.addr, tok, m.encode()));
+                    sends.push((p.addr, tok, false, m.encode()));
                 }
             }
             if Some(i) == from {
                 if let Some(a) = p.rx.take_ack() {
-                    sends.push((p.addr, tok, a.encode()));
+                    sends.push((p.addr, tok, false, a.encode()));
                 }
             }
         }
-        for (a, tok, d) in sends {
-            self.send_player_raw(a, tok, d);
+        for (a, tok, is_v3, d) in sends {
+            if is_v3 {
+                self.out.push((a, d));
+            } else {
+                self.send_player_raw(a, tok, d);
+            }
         }
     }
 
@@ -2715,13 +2822,21 @@ impl Core {
                     _ => false,
                 };
             if by_channel || players.contains(&rid) || near {
-                to.push(r.addr);
+                to.push((r.addr, r.wire.is_v3()));
             }
         }
         let heard_by = to.len().min(u16::MAX as usize) as u16;
-        let m = Msg::VoiceFrom { from: id, seq, range, data }.encode();
-        for addr in to {
-            self.out.push((addr, m.clone()));
+        let legacy = Msg::VoiceFrom { from: id, seq, range, data: data.clone() }.encode();
+        let mut v3 = Vec::new();
+        let _ = (V3VoiceFrom { from: id, seq, range, data }).encode(&mut v3);
+        for (addr, is_v3) in to {
+            if is_v3 {
+                if !v3.is_empty() {
+                    self.out.push((addr, v3.clone()));
+                }
+            } else {
+                self.out.push((addr, legacy.clone()));
+            }
         }
         self.voice_ack(id, now, seq, heard_by, 0);
     }
@@ -2735,7 +2850,15 @@ impl Core {
         }
         p.voice_ack_at = now;
         let addr = p.addr;
-        self.out.push((addr, Msg::VoiceAck { seq, heard_by, flags }.encode()));
+        let is_v3 = p.wire.is_v3();
+        if is_v3 {
+            let mut buf = Vec::with_capacity(12);
+            if (V3VoiceAck { seq, heard_by, flags }).encode(&mut buf).is_ok() {
+                self.out.push((addr, buf));
+            }
+        } else {
+            self.out.push((addr, Msg::VoiceAck { seq, heard_by, flags }.encode()));
+        }
     }
 
     /// Server scripts mute a player's voice for everyone (MumbleSetPlayerMuted).
@@ -3367,7 +3490,9 @@ impl Core {
                     }
                     blob::KIND_HELLO_NET => {
                         if let Some((want, _)) = blob::read_hello_net(&body) {
-                            let agreed = want & self.server_net_caps();
+                            let is_v3 = self.players.get(&id).is_some_and(|p| p.wire.is_v3());
+                            let caps = self.server_net_caps();
+                            let agreed = if is_v3 { want & caps & !blob::NET_TOKEN } else { want & caps };
                             let tok = if (agreed & blob::NET_TOKEN) != 0 {
                                 self.next_session_token()
                             } else {
@@ -5326,7 +5451,9 @@ impl Core {
             let max_dgram = self.cfg.max_dgram_bytes.clamp(512, vimp_proto::SNAPSHOT_MAX_BYTES);
             let mut out: Vec<Vec<u8>> = Vec::new();
             if v3_player {
-                p.tx = RelSend::default();
+                if !p.wire.gameplay() {
+                    p.tx = RelSend::default();
+                }
                 let entries: Vec<V3SnapshotEntry> = moved
                     .iter()
                     .map(|m| V3SnapshotEntry { net: m.net, time: m.t, pose: vimp_wire::Pose::from_legacy(&m.pose) })
@@ -5344,6 +5471,9 @@ impl Core {
                             out.push(buf);
                         }
                     }
+                }
+                if p.wire.gameplay() {
+                    out.extend(v3_reliable_frames(p, now, max_dgram));
                 }
                 for d in out {
                     self.out.push((addr, d));

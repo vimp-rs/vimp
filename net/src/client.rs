@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use vimp_proto::client::Client as LegacyClient;
-use vimp_proto::{ClockSync, Pose};
+use vimp_proto::{blob, ClockSync, Item as ProtoItem, Pose, RelRecv, RelSend};
 use vimp_wire::handshake::{client_handle_reply, client_probe, Reply};
 use vimp_wire::{
-    Ack, Bye, Frame, Kind, Move, Ping, Pong, Pose as WirePose, ReadyAck, Refuse, SnapshotEntry,
-    SnapshotView, WireError, KNOWN_FEATURES,
+    Ack, Bye, Frame, GlobalBlips, Item as WireItem, Kind, Move, Ping, Pong, Pose as WirePose, ReadyAck, Refuse,
+    Reliable, SnapshotEntry, SnapshotView, Voice, VoiceAck, VoiceFrom, VoiceState, WireError, FEATURE_GAMEPLAY_V3,
+    KNOWN_FEATURES, MAX_DATAGRAM,
 };
 
 pub const PROBE_INTERVAL_MS: u64 = 1000;
@@ -81,10 +82,16 @@ pub struct V3Client {
     pub snapshots_received: u64,
     pub closed: bool,
     pub refused: Option<String>,
+    pub voice_frames: Vec<VoiceFrom>,
+    pub voice_acks: Vec<VoiceAck>,
+    pub global_blips: Vec<GlobalBlips>,
     move_seq: u32,
     last_ping: Option<u64>,
     pings: u32,
     snapshot_entries: Vec<SnapshotEntry>,
+    tx: RelSend,
+    rx: RelRecv,
+    items: Vec<ProtoItem>,
     out: Vec<Vec<u8>>,
 }
 
@@ -92,6 +99,9 @@ impl V3Client {
     pub fn from_ack(ack: ReadyAck, now: u64) -> Self {
         let mut clock = ClockSync::default();
         clock.offset = Some(ack.server_ms as i64 - now as i64);
+        let mut tx = RelSend::default();
+        tx.rto_mode = true;
+        tx.fast_retransmit = true;
         V3Client {
             ack,
             clock,
@@ -100,12 +110,22 @@ impl V3Client {
             snapshots_received: 0,
             closed: false,
             refused: None,
+            voice_frames: Vec::new(),
+            voice_acks: Vec::new(),
+            global_blips: Vec::new(),
             move_seq: 0,
             last_ping: None,
             pings: 0,
             snapshot_entries: Vec::new(),
+            tx,
+            rx: RelRecv::default(),
+            items: Vec::new(),
             out: Vec::new(),
         }
+    }
+
+    fn gameplay(&self) -> bool {
+        self.ack.features & FEATURE_GAMEPLAY_V3 != 0
     }
 
     pub fn player_id(&self) -> u16 {
@@ -128,6 +148,22 @@ impl V3Client {
         std::mem::take(&mut self.snapshot_entries)
     }
 
+    pub fn take_items(&mut self) -> Vec<ProtoItem> {
+        std::mem::take(&mut self.items)
+    }
+
+    pub fn take_voice_frames(&mut self) -> Vec<VoiceFrom> {
+        std::mem::take(&mut self.voice_frames)
+    }
+
+    pub fn take_voice_acks(&mut self) -> Vec<VoiceAck> {
+        std::mem::take(&mut self.voice_acks)
+    }
+
+    pub fn take_global_blips(&mut self) -> Vec<GlobalBlips> {
+        std::mem::take(&mut self.global_blips)
+    }
+
     pub fn queued(&self) -> usize {
         self.out.len()
     }
@@ -145,6 +181,34 @@ impl V3Client {
             }
             self.last_ping = Some(now);
             self.pings += 1;
+        }
+        if self.gameplay() {
+            if self.tx.has_work(now) {
+                let (upto, mask) = self.rx.ack_pair();
+                let batches = self.tx.due_batches(now, 64, MAX_DATAGRAM.saturating_sub(3), upto, mask);
+                if !batches.is_empty() {
+                    self.rx.clear_ack_due();
+                    for m in batches {
+                        if let vimp_proto::Msg::RelBatch { ack_upto, ack_mask, items } = m {
+                            let msg = Reliable {
+                                ack_upto,
+                                ack_mask,
+                                items: items.into_iter().map(|(seq, it)| (seq, WireItem::from_legacy(&it))).collect(),
+                            };
+                            let mut buf = Vec::new();
+                            if msg.encode(&mut buf).is_ok() {
+                                out.push(buf);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(vimp_proto::Msg::Ack { upto, mask }) = self.rx.take_ack() {
+                let mut buf = Vec::with_capacity(12);
+                if (Ack { upto, mask }).encode(&mut buf).is_ok() {
+                    out.push(buf);
+                }
+            }
         }
         out
     }
@@ -186,8 +250,91 @@ impl V3Client {
                 self.refused = Some(refuse.reason.to_string());
                 true
             }
+            Kind::Ack => {
+                let Ok(ack) = Ack::decode_frame(frame) else { return false };
+                if !self.gameplay() {
+                    return false;
+                }
+                self.tx.on_ack_at(ack.upto, ack.mask, now);
+                true
+            }
+            Kind::Reliable => {
+                let Ok(rel) = Reliable::decode_frame(frame) else { return false };
+                if !self.gameplay() {
+                    return false;
+                }
+                self.tx.on_ack_at(rel.ack_upto, rel.ack_mask, now);
+                for (seq, item) in rel.items {
+                    for ready in self.rx.on_rel(seq, item.to_legacy()) {
+                        self.items.push(ready);
+                    }
+                }
+                true
+            }
+            Kind::VoiceFrom => {
+                let Ok(frame) = VoiceFrom::decode_frame(frame) else { return false };
+                if !self.gameplay() {
+                    return false;
+                }
+                self.voice_frames.push(frame);
+                true
+            }
+            Kind::VoiceAck => {
+                let Ok(ack) = VoiceAck::decode_frame(frame) else { return false };
+                if !self.gameplay() {
+                    return false;
+                }
+                self.voice_acks.push(ack);
+                true
+            }
+            Kind::GlobalBlips => {
+                let Ok(blips) = GlobalBlips::decode_frame(frame) else { return false };
+                if !self.gameplay() {
+                    return false;
+                }
+                self.global_blips.push(blips);
+                true
+            }
             _ => false,
         }
+    }
+
+    pub fn queue_item(&mut self, item: ProtoItem) -> Result<(), WireError> {
+        if self.closed || !self.gameplay() {
+            return Err(WireError::UnexpectedKind);
+        }
+        self.tx.push(item);
+        Ok(())
+    }
+
+    pub fn send_blob(&mut self, kind: u8, body: &[u8]) -> Result<(), WireError> {
+        if self.closed || !self.gameplay() {
+            return Err(WireError::UnexpectedKind);
+        }
+        for item in blob::split(kind, body) {
+            self.tx.push(item);
+        }
+        Ok(())
+    }
+
+    pub fn queue_voice_state(&mut self, channel: i32, listens: Vec<i32>) -> Result<(), WireError> {
+        if self.closed || !self.gameplay() {
+            return Err(WireError::UnexpectedKind);
+        }
+        let mut buf = Vec::new();
+        VoiceState { channel, listens }.encode(&mut buf)?;
+        self.out.push(buf);
+        Ok(())
+    }
+
+    pub fn queue_voice(&mut self, voice: &Voice) -> Result<(), WireError> {
+        if self.closed || !self.gameplay() {
+            return Err(WireError::UnexpectedKind);
+        }
+        let mut buf = Vec::new();
+        voice.encode(&mut buf)?;
+        self.out.push(buf);
+        Ok(())
     }
 
     pub fn queue_move(&mut self, net: u16, pose: &Pose, now: u64) -> Result<(), SendError> {
@@ -329,6 +476,34 @@ impl ClientCore {
         }
     }
 
+    pub fn take_v3_items(&mut self) -> Vec<ProtoItem> {
+        match &mut self.state {
+            State::V3(v3) => v3.take_items(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn take_v3_voice_frames(&mut self) -> Vec<VoiceFrom> {
+        match &mut self.state {
+            State::V3(v3) => v3.take_voice_frames(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn take_v3_voice_acks(&mut self) -> Vec<VoiceAck> {
+        match &mut self.state {
+            State::V3(v3) => v3.take_voice_acks(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn take_v3_global_blips(&mut self) -> Vec<GlobalBlips> {
+        match &mut self.state {
+            State::V3(v3) => v3.take_global_blips(),
+            _ => Vec::new(),
+        }
+    }
+
     fn probe_datagram(&self) -> Vec<u8> {
         client_probe(
             &self.config.name,
@@ -438,6 +613,7 @@ mod tests {
     use vimp_proto::Msg;
     use vimp_wire::encode_accept;
     use vimp_wire::handshake::{server_inspect_hello, HelloKind};
+    use vimp_wire::legacy::WireKind;
     use vimp_wire::{encode_snapshot, FEATURE_SNAPSHOT_V3};
 
     fn config(session: u64) -> ClientConfig {
@@ -697,5 +873,150 @@ mod tests {
         assert_eq!(back.rot, legacy.rot);
         assert_eq!(back.flags, legacy.flags);
         assert_eq!(back.spin, None);
+    }
+
+    fn reliables(datagrams: &[Vec<u8>]) -> Vec<Reliable> {
+        datagrams
+            .iter()
+            .filter_map(|d| {
+                let frame = Frame::parse(d).ok()?;
+                (frame.kind == Kind::Reliable).then(|| Reliable::decode_frame(frame).unwrap())
+            })
+            .collect()
+    }
+
+    fn acks(datagrams: &[Vec<u8>]) -> Vec<Ack> {
+        datagrams
+            .iter()
+            .filter_map(|d| {
+                let frame = Frame::parse(d).ok()?;
+                (frame.kind == Kind::Ack).then(|| Ack::decode_frame(frame).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn v3_reliable_items_send_ack_and_retransmit_until_acked() {
+        let mut client = with_v3(20, KNOWN_FEATURES, 0);
+        client.v3_mut().unwrap().send_blob(blob::KIND_CHAT, b"hello").unwrap();
+        let out = client.tick(100);
+        let rel = reliables(&out);
+        assert_eq!(rel.len(), 1);
+        assert_eq!((rel[0].ack_upto, rel[0].ack_mask), (0, 0));
+        assert_eq!(rel[0].items.len(), 1);
+        assert_eq!(rel[0].items[0].0, 1);
+        assert_eq!(rel[0].items[0].1, WireItem::Blob { kind: blob::KIND_CHAT, more: false, data: b"hello".to_vec() });
+        assert!(out.iter().all(|d| WireKind::classify(d) == Some(WireKind::V3)));
+
+        let quiet = client.tick(150);
+        assert!(reliables(&quiet).is_empty());
+
+        let resent = client.tick(500);
+        let rel = reliables(&resent);
+        assert_eq!(rel.len(), 1);
+        assert_eq!(rel[0].items.len(), 1);
+        assert_eq!(rel[0].items[0].0, 1);
+        assert_eq!(rel[0].items[0].1, WireItem::Blob { kind: blob::KIND_CHAT, more: false, data: b"hello".to_vec() });
+
+        let mut ack = Vec::new();
+        Ack { upto: 1, mask: 0 }.encode(&mut ack).unwrap();
+        assert!(client.on_datagram(&ack, 510));
+        for later in [540, 800, 1200] {
+            assert!(reliables(&client.tick(later)).is_empty(), "acked item must not be sent again");
+        }
+    }
+
+    #[test]
+    fn v3_reliable_receive_is_ordered_and_acked() {
+        let mut client = with_v3(21, KNOWN_FEATURES, 0);
+        let blob = |data: &[u8]| WireItem::Blob { kind: blob::KIND_CHAT, more: false, data: data.to_vec() };
+        let mut out_of_order = Vec::new();
+        Reliable { ack_upto: 0, ack_mask: 0, items: vec![(3, blob(b"third")), (1, blob(b"first"))] }.encode(&mut out_of_order).unwrap();
+        assert!(client.on_datagram(&out_of_order, 10));
+        let items = client.take_v3_items();
+        assert_eq!(items, vec![ProtoItem::Blob { kind: blob::KIND_CHAT, more: false, data: b"first".to_vec() }]);
+        assert!(client.take_v3_items().is_empty());
+        let datagrams = client.tick(20);
+        assert_eq!(acks(&datagrams), vec![Ack { upto: 1, mask: 1 }]);
+        assert!(datagrams.iter().all(|d| WireKind::classify(d) == Some(WireKind::V3)));
+
+        let mut middle = Vec::new();
+        Reliable { ack_upto: 0, ack_mask: 0, items: vec![(2, blob(b"second"))] }.encode(&mut middle).unwrap();
+        assert!(client.on_datagram(&middle, 30));
+        let items = client.take_v3_items();
+        assert_eq!(
+            items,
+            vec![
+                ProtoItem::Blob { kind: blob::KIND_CHAT, more: false, data: b"second".to_vec() },
+                ProtoItem::Blob { kind: blob::KIND_CHAT, more: false, data: b"third".to_vec() },
+            ]
+        );
+        let datagrams = client.tick(40);
+        assert_eq!(acks(&datagrams), vec![Ack { upto: 3, mask: 0 }]);
+
+        let mut duplicate = Vec::new();
+        Reliable { ack_upto: 0, ack_mask: 0, items: vec![(2, blob(b"again"))] }.encode(&mut duplicate).unwrap();
+        assert!(client.on_datagram(&duplicate, 50));
+        assert!(client.take_v3_items().is_empty());
+        assert_eq!(acks(&client.tick(60)), vec![Ack { upto: 3, mask: 0 }]);
+    }
+
+    #[test]
+    fn v3_gameplay_channels_are_gated_by_feature_bit() {
+        let mut client = with_v3(22, FEATURE_SNAPSHOT_V3, 0);
+        assert_eq!(client.v3().unwrap().features() & FEATURE_GAMEPLAY_V3, 0);
+        assert_eq!(client.v3_mut().unwrap().queue_item(ProtoItem::Gone { net: 1 }), Err(WireError::UnexpectedKind));
+        assert_eq!(client.v3_mut().unwrap().send_blob(blob::KIND_CHAT, b"x"), Err(WireError::UnexpectedKind));
+        assert_eq!(client.v3_mut().unwrap().queue_voice_state(1, Vec::new()), Err(WireError::UnexpectedKind));
+        assert_eq!(
+            client.v3_mut().unwrap().queue_voice(&Voice { seq: 1, flags: 0, range: 1.0, channels: Vec::new(), players: Vec::new(), data: vec![1] }),
+            Err(WireError::UnexpectedKind)
+        );
+        let mut rel = Vec::new();
+        Reliable { ack_upto: 1, ack_mask: 0, items: vec![(1, WireItem::Gone { net: 2 })] }.encode(&mut rel).unwrap();
+        assert!(!client.on_datagram(&rel, 10));
+        assert!(client.take_v3_items().is_empty());
+        let mut from = Vec::new();
+        VoiceFrom { from: 2, seq: 1, range: 5.0, data: vec![1, 2] }.encode(&mut from).unwrap();
+        assert!(!client.on_datagram(&from, 11));
+        assert!(client.take_v3_voice_frames().is_empty());
+        let mut blips = Vec::new();
+        GlobalBlips { seq: 1, part: 0, parts: 1, players: vec![(2, [1.0, 2.0, 3.0])] }.encode(&mut blips).unwrap();
+        assert!(!client.on_datagram(&blips, 12));
+        assert!(client.take_v3_global_blips().is_empty());
+        let out = client.tick(1000);
+        assert!(out.iter().all(|d| Frame::parse(d).unwrap().kind == Kind::Ping));
+    }
+
+    #[test]
+    fn v3_voice_and_global_blips_roundtrip_on_the_client() {
+        let mut client = with_v3(23, KNOWN_FEATURES, 0);
+        client.v3_mut().unwrap().queue_voice_state(5, vec![7, 8]).unwrap();
+        let voice = Voice { seq: 9, flags: 1, range: 25.0, channels: vec![5], players: vec![2], data: vec![0xFC; 32] };
+        client.v3_mut().unwrap().queue_voice(&voice).unwrap();
+        let out = client.tick(100);
+        assert!(out.iter().all(|d| WireKind::classify(d) == Some(WireKind::V3)));
+        let frames: Vec<_> = out.iter().map(|d| Frame::parse(d).unwrap()).collect();
+        let state = frames.iter().find(|f| f.kind == Kind::VoiceState).expect("voice state frame");
+        assert_eq!(VoiceState::decode_frame(*state).unwrap(), VoiceState { channel: 5, listens: vec![7, 8] });
+        let v = frames.iter().find(|f| f.kind == Kind::Voice).expect("voice frame");
+        assert_eq!(Voice::decode_frame(*v).unwrap(), voice);
+
+        let mut from = Vec::new();
+        VoiceFrom { from: 4, seq: 9, range: 25.0, data: vec![1, 2, 3] }.encode(&mut from).unwrap();
+        assert!(client.on_datagram(&from, 110));
+        let mut ack = Vec::new();
+        VoiceAck { seq: 9, heard_by: 1, flags: 1 }.encode(&mut ack).unwrap();
+        assert!(client.on_datagram(&ack, 111));
+        let mut blips = Vec::new();
+        GlobalBlips { seq: 12, part: 0, parts: 1, players: vec![(4, [1.5, 2.5, 3.5])] }.encode(&mut blips).unwrap();
+        assert!(client.on_datagram(&blips, 112));
+
+        assert_eq!(client.take_v3_voice_frames(), vec![VoiceFrom { from: 4, seq: 9, range: 25.0, data: vec![1, 2, 3] }]);
+        assert_eq!(client.take_v3_voice_acks(), vec![VoiceAck { seq: 9, heard_by: 1, flags: 1 }]);
+        assert_eq!(
+            client.take_v3_global_blips(),
+            vec![GlobalBlips { seq: 12, part: 0, parts: 1, players: vec![(4, [1.5, 2.5, 3.5])] }]
+        );
     }
 }
