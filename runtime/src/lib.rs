@@ -7,10 +7,12 @@ pub mod keyheld;
 pub mod kvp_namespace;
 pub mod lobby;
 pub mod netlost;
+pub mod nui_device_diag;
 pub mod nui_profile;
 pub mod pending;
 pub mod playback;
 pub mod profiler;
+pub mod pushask;
 pub mod refbudget;
 pub mod resource_draw;
 pub mod resmon;
@@ -49,6 +51,13 @@ pub use netlost::{LostBox, Out as NetLostOut, Watch as NetLostWatch, DROPPED_SHO
 pub use nui_profile::{
     coalesced as nui_coalesced, json as nui_json, Ring as NuiRing, Result as NuiResult, Sample as NuiSample,
     Trace as NuiTrace,
+};
+pub use nui_device_diag::{
+    is_device_loss, summarize as summarize_gpu_nodes, Counts as GpuCounts, Latch as GpuLossLatch,
+    Loss as GpuLoss, Node as GpuNode, Stage as GpuStage,
+};
+pub use pushask::{
+    about_to_hit, worth_touch as worth_push_touch, Asker as PushAsker, In as PushIn, Params as PushParams,
 };
 pub use pending::{pool_use, read_table, Table as PendingTable};
 pub use resource_draw::{
