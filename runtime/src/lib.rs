@@ -10,6 +10,7 @@ pub mod resmon;
 pub mod resources;
 pub mod roster;
 pub mod runtime;
+pub mod serverlist;
 pub mod serverui;
 pub mod transport;
 pub mod voice;
@@ -39,5 +40,9 @@ pub use roster::Entry;
 pub use runtime::{ClientRuntime, ConnectionState, JoinProgress, Protocol, RuntimeConfig, RuntimeEvent};
 pub use resources::Resources;
 pub use serverui::{Off, Part};
+pub use serverlist::{
+    list_command, order as order_servers, parse as parse_servers, play_command, quote_arg, title as server_title,
+    value as server_value, Server as ListedServer,
+};
 pub use transport::{ClientLink, LinkStats, LinkStep, UdpTransport, MAX_DATAGRAM, RECEIVE_BATCH};
 pub use world::{RemotePlayer, RemotePose, RemoteWorld};
