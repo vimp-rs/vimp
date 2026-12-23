@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use vimp_client::{ClientRuntime, ConnectionState, Protocol, RuntimeConfig, RuntimeEvent};
-use vimp_proto::{Item, Moved, Msg, Pose, ENTITY_PLAYER};
+use vimp_proto::{blob, Item, Moved, Msg, Pose, ENTITY_PLAYER};
 use vimp_server::{Config, Core};
 
 fn addr(port: u16) -> SocketAddr {
@@ -222,4 +222,129 @@ fn legacy_fallback_plays_back_legacy_remotes_and_sends_moves() {
     assert!(!outgoing.is_empty());
     assert!(outgoing.iter().any(|d| matches!(Msg::decode(d), Some(Msg::Move { net: 5, .. }))));
     assert_eq!(runtime.moves_sent(), 1);
+}
+
+#[test]
+fn legacy_runtime_applies_resource_blobs_to_join_progress_and_asks_for_file_ref() {
+    let mut runtime = ClientRuntime::new(RuntimeConfig::new("OldSchool"));
+    let session = runtime.session();
+    let _ = runtime.tick(0, None);
+    let welcome = Msg::welcome_with_session(5, 20, 5000, session);
+    assert!(runtime.on_datagram(&welcome, 5));
+    let _ = runtime.take_events();
+    assert!(!runtime.join_busy(5));
+    assert_eq!(runtime.join_progress(5).resource_count, 0);
+
+    let hello = Msg::Rel {
+        seq: 1,
+        item: Item::Blob { kind: blob::KIND_HELLO_LATENT, more: false, data: Vec::new() },
+    }
+    .encode();
+    assert!(runtime.on_datagram(&hello, 100));
+    let p = runtime.join_progress(100);
+    assert!(p.busy);
+    assert_eq!(p.log, vec!["Requesting resources...".to_string()]);
+    assert!(runtime.join_busy(60_099));
+    assert!(!runtime.join_busy(60_100));
+    assert!(runtime.resources().latent());
+
+    let file = Msg::Rel {
+        seq: 2,
+        item: Item::Blob {
+            kind: blob::KIND_FILE,
+            more: false,
+            data: blob::file("car", "a.lua", b"print(1)"),
+        },
+    }
+    .encode();
+    assert!(runtime.on_datagram(&file, 200));
+    let p = runtime.join_progress(200);
+    assert_eq!(p.resource_count, 1);
+    assert_eq!(p.file_count, 1);
+    assert_eq!(p.bytes, 8);
+    assert_eq!(p.current, "car/a.lua");
+    assert_eq!(p.log, vec!["Requesting resources...", "Downloading car/a.lua"]);
+    assert_eq!(runtime.resources().file("car", "a.lua"), Some(&b"print(1)"[..]));
+    assert!(!runtime.join_busy(60_100));
+
+    let start = Msg::Rel {
+        seq: 3,
+        item: Item::Blob {
+            kind: blob::KIND_START,
+            more: false,
+            data: blob::start("car", &["a.lua".to_string()]),
+        },
+    }
+    .encode();
+    assert!(runtime.on_datagram(&start, 300));
+    let p = runtime.join_progress(300);
+    assert_eq!(p.started_count, 1);
+    assert_eq!(p.current, "car");
+    assert_eq!(p.log.last().map(String::as_str), Some("Starting car"));
+    assert_eq!(runtime.resources().scripts("car"), Some(&["a.lua".to_string()][..]));
+    assert!(runtime.join_busy(799));
+    assert!(!runtime.join_busy(800));
+
+    let sha = [9u8; 32];
+    let wanted = Msg::Rel {
+        seq: 4,
+        item: Item::Blob {
+            kind: blob::KIND_FILE_REF,
+            more: false,
+            data: blob::file_ref("car", "b.lua", &sha, 4),
+        },
+    }
+    .encode();
+    assert!(runtime.on_datagram(&wanted, 1000));
+    assert!(runtime.join_busy(1000));
+    let outgoing = runtime.tick(1000, None);
+    let mut asked = false;
+    for datagram in &outgoing {
+        if let Some(Msg::Rel { item: Item::Blob { kind, data, .. }, .. }) = Msg::decode(datagram) {
+            if kind == blob::KIND_FILE_WANT {
+                let got = blob::read_file_want(&data).unwrap();
+                assert_eq!(got.0, "car");
+                assert_eq!(got.1, "b.lua");
+                assert_eq!(got.2, sha);
+                asked = true;
+            }
+        }
+    }
+    assert!(asked, "FILE_WANT did not reach the wire");
+
+    let arrived = Msg::Rel {
+        seq: 5,
+        item: Item::Blob {
+            kind: blob::KIND_FILE,
+            more: false,
+            data: blob::file("car", "b.lua", b"bbbb"),
+        },
+    }
+    .encode();
+    assert!(runtime.on_datagram(&arrived, 1100));
+    let p = runtime.join_progress(1100);
+    assert_eq!(p.file_count, 2);
+    assert_eq!(p.bytes, 12);
+    assert_eq!(p.started_count, 1);
+    assert_eq!(p.log.last().map(String::as_str), Some("Downloading car/b.lua"));
+    assert!(runtime.join_busy(1599));
+    assert!(!runtime.join_busy(1600));
+
+    let stop = Msg::Rel {
+        seq: 6,
+        item: Item::Blob {
+            kind: blob::KIND_STOP,
+            more: false,
+            data: blob::stop("car"),
+        },
+    }
+    .encode();
+    assert!(runtime.on_datagram(&stop, 1700));
+    let p = runtime.join_progress(1700);
+    assert_eq!(p.resource_count, 0);
+    assert_eq!(p.file_count, 0);
+    assert_eq!(p.bytes, 0);
+    assert_eq!(p.started_count, 1);
+    assert!(runtime.resources().files("car").is_none());
+    assert!(!runtime.join_busy(200_000));
 }

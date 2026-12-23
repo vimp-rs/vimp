@@ -7,6 +7,7 @@ use vimp_wire::FEATURE_GAMEPLAY_V3;
 use crate::chatcmd::{self, ServerChat};
 use crate::netlost::{LostBox, Out as NetLostOut, Watch};
 use crate::resmon::ResmonState;
+use crate::resources::Resources;
 use crate::roster;
 use crate::serverui::{self, Off};
 use crate::world::{RemotePose, RemoteWorld};
@@ -100,6 +101,7 @@ pub struct ClientRuntime {
     server_ui: Off,
     server_chat: ServerChat,
     resmon: ResmonState,
+    resources: Resources,
     last_move_at: Option<u64>,
     last_state: ConnectionState,
     last_player: Option<u16>,
@@ -159,6 +161,7 @@ impl ClientRuntime {
             server_ui: Off::default(),
             server_chat: ServerChat::default(),
             resmon: ResmonState::default(),
+            resources: Resources::new(),
             last_move_at: None,
             last_state,
             last_player: None,
@@ -336,6 +339,18 @@ impl ClientRuntime {
         &mut self.resmon
     }
 
+    pub fn resources(&self) -> &Resources {
+        &self.resources
+    }
+
+    pub fn join_busy(&self, now: u64) -> bool {
+        self.resources.join_busy(now)
+    }
+
+    pub fn join_progress(&self, now: u64) -> JoinProgress {
+        self.resources.join_progress(now)
+    }
+
     pub fn send_blob(&mut self, kind: u8, body: &[u8]) -> Result<(), SendError> {
         if self.net.is_closed() {
             return Err(SendError::NotConnected);
@@ -374,10 +389,12 @@ impl ClientRuntime {
         self.convars.clear();
         self.server_ui = Off::default();
         self.resmon.reset_server();
+        self.resources.reset();
         self.sent_health = None;
         if let Some(legacy) = self.net.legacy_mut() {
             legacy.hello_net(blob::NET_PLAYER_BASELINE);
         }
+        let _ = self.send_blob(blob::KIND_HELLO_LATENT, &[]);
         let _ = self.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
         let _ = self.send_blob(blob::KIND_HELLO_CHAT, &[]);
         let _ = self.send_blob(blob::KIND_HELLO_PLAYERS, &[]);
@@ -437,6 +454,7 @@ impl ClientRuntime {
         self.server_ui = Off::default();
         self.resmon.reset_server();
         self.resmon.mine.clear();
+        self.resources.reset();
         if had_ui {
             self.events.push(RuntimeEvent::ServerUiChanged { off: Off::default() });
         }
@@ -520,6 +538,18 @@ impl ClientRuntime {
             blob::KIND_DEVTOOLS => {
                 let allowed = body.first() == Some(&1);
                 self.events.push(RuntimeEvent::Devtools { allowed });
+            }
+            blob::KIND_FILE
+            | blob::KIND_FILE_REF
+            | blob::KIND_START
+            | blob::KIND_STOP
+            | blob::KIND_HELLO_LATENT
+            | blob::KIND_LATENT => {
+                self.resources.on_blob(kind, body, now);
+                let wants = self.resources.take_outbox();
+                for (kind, body) in wants {
+                    let _ = self.send_blob(kind, &body);
+                }
             }
             _ => {}
         }

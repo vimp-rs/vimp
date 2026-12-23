@@ -638,6 +638,7 @@ impl ClientShell {
         self.sync_settings();
         self.refresh_names(env);
         self.world_ready = env.world_ready();
+        self.join_progress = self.link.runtime().join_progress(now);
         self.update_join(now);
         self.sync_link(now);
         self.update_hud_state(env);
@@ -1217,6 +1218,71 @@ mod tests {
         assert!(s.join_open());
         s.step(1000, &mut env);
         assert!(!s.join_open());
+    }
+
+    #[test]
+    fn step_feeds_the_join_screen_from_runtime_resource_blobs() {
+        let mut s = shell();
+        let mut env = TestEnv::new();
+        let welcome = vimp_proto::Msg::welcome_with_session(5, 20, 5000, s.link.runtime().session());
+        assert!(s.link.runtime_mut().on_datagram(&welcome, 100));
+        let rel = |seq: u32, kind: u8, data: Vec<u8>| {
+            vimp_proto::Msg::Rel {
+                seq,
+                item: vimp_proto::Item::Blob { kind, more: false, data },
+            }
+            .encode()
+        };
+        assert!(s
+            .link
+            .runtime_mut()
+            .on_datagram(&rel(1, vimp_proto::blob::KIND_HELLO_LATENT, Vec::new()), 100));
+        assert!(s.link.runtime_mut().on_datagram(
+            &rel(
+                2,
+                vimp_proto::blob::KIND_FILE,
+                vimp_proto::blob::file("car", "a.lua", b"abc"),
+            ),
+            110
+        ));
+        s.world_ready = true;
+        env.world_ready.set(true);
+        s.step(110, &mut env);
+        assert!(s.join_progress.busy);
+        assert_eq!(s.join_progress.resource_count, 1);
+        assert_eq!(s.join_progress.file_count, 1);
+        assert_eq!(s.join_progress.bytes, 3);
+        assert_eq!(s.join_progress.current, "car/a.lua");
+        assert_eq!(
+            s.join_progress.log,
+            vec!["Requesting resources...".to_string(), "Downloading car/a.lua".to_string()]
+        );
+        let v = s.join_screen_view(110);
+        assert_eq!(v.phase, 2);
+        assert_eq!(v.headline, "DOWNLOADING RESOURCES");
+        assert_eq!(v.detail, "car/a.lua");
+        assert_eq!(v.resource_count, 1);
+        assert!(s.join_open());
+
+        assert!(s.link.runtime_mut().on_datagram(
+            &rel(
+                3,
+                vimp_proto::blob::KIND_START,
+                vimp_proto::blob::start("car", &["a.lua".to_string()]),
+            ),
+            200
+        ));
+        s.step(200, &mut env);
+        let v = s.join_screen_view(200);
+        assert_eq!(v.phase, 3);
+        assert_eq!(v.headline, "STARTING RESOURCES");
+        assert_eq!(v.detail, "1 / 1 resources");
+        assert_eq!(s.join_progress.started_count, 1);
+
+        s.step(800, &mut env);
+        assert!(!s.join_progress.busy);
+        assert_eq!(s.join_screen_view(800).phase, 4);
+        assert!(s.join_open());
     }
 
     #[test]

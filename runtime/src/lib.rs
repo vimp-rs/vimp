@@ -5,6 +5,7 @@ pub mod host;
 pub mod netlost;
 pub mod playback;
 pub mod resmon;
+pub mod resources;
 pub mod roster;
 pub mod runtime;
 pub mod serverui;
@@ -28,6 +29,7 @@ pub use resmon::{
 };
 pub use roster::Entry;
 pub use runtime::{ClientRuntime, ConnectionState, JoinProgress, Protocol, RuntimeConfig, RuntimeEvent};
+pub use resources::Resources;
 pub use serverui::{Off, Part};
 pub use transport::{ClientLink, LinkStats, LinkStep, UdpTransport, MAX_DATAGRAM, RECEIVE_BATCH};
 pub use world::{RemotePlayer, RemotePose, RemoteWorld};
