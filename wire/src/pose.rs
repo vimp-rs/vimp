@@ -61,7 +61,7 @@ impl Pose {
     pub fn from_legacy(pose: &vimp_proto::Pose) -> Self {
         Pose {
             pos: pose.pos,
-            heading: pose.heading,
+            heading: pose.heading.to_radians(),
             vel: pose.vel,
             flags: pose.flags,
             rot: pose.rot,
@@ -71,7 +71,7 @@ impl Pose {
     pub fn to_legacy(&self) -> vimp_proto::Pose {
         vimp_proto::Pose {
             pos: self.pos,
-            heading: self.heading,
+            heading: self.heading.to_degrees().rem_euclid(360.0),
             vel: self.vel,
             flags: self.flags,
             rot: self.rot,
@@ -156,6 +156,36 @@ mod tests {
         pose.rot[0] = f32::INFINITY;
         let mut buf = Vec::new();
         assert_eq!(pose.encode_into(&mut buf), Err(WireError::InvalidValue));
+    }
+
+    #[test]
+    fn legacy_heading_degrees_convert_to_wire_radians() {
+        let legacy = vimp_proto::Pose {
+            pos: [10.0, 20.0, 30.0],
+            heading: 350.0,
+            vel: [1.0, 0.0, 0.0],
+            flags: 4,
+            rot: [0.1, -0.2],
+            spin: None,
+        };
+        let wire = Pose::from_legacy(&legacy);
+        assert!((wire.heading - 350f32.to_radians()).abs() < 1e-5);
+        let mut buf = Vec::new();
+        wire.encode_into(&mut buf).unwrap();
+        let mut reader = Reader::new(&buf);
+        let decoded = Pose::decode_from(&mut reader).unwrap();
+        let back = decoded.to_legacy();
+        let diff = ((back.heading - 350.0 + 540.0).rem_euclid(360.0) - 180.0).abs();
+        assert!(diff < 0.02, "heading roundtrip {}", back.heading);
+        assert_eq!(back.pos, legacy.pos);
+        for i in 0..3 {
+            assert!((back.vel[i] - legacy.vel[i]).abs() <= 1.0 / 128.0);
+        }
+        assert_eq!(back.flags, legacy.flags);
+        for i in 0..2 {
+            assert!((back.rot[i] - legacy.rot[i]).abs() <= 1.0 / 16384.0);
+        }
+        assert_eq!(back.spin, None);
     }
 
     #[test]

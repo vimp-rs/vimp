@@ -2285,6 +2285,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vimp-client"
+version = "0.1.0"
+dependencies = [
+ "vimp-net",
+ "vimp-proto",
+ "vimp-server",
+ "vimp-wire",
+]
+
+[[package]]
 name = "vimp-hook"
 version = "0.1.0"
 dependencies = [

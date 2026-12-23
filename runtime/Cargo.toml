@@ -1,0 +1,13 @@
+[package]
+name = "vimp-client"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+vimp-net = { path = "../net" }
+vimp-proto = { path = "../proto" }
+vimp-wire = { path = "../wire" }
+
+[dev-dependencies]
+vimp-server = { path = "../server" }

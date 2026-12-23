@@ -161,6 +161,7 @@ fn v3_move_reaches_other_v3_player_in_v3_snapshot() {
     assert_eq!(entry.time, 100);
     assert_eq!(entry.pose.pos, [10.0, 20.0, 30.0]);
     assert_eq!(entry.pose.flags, 3);
+    assert!((entry.pose.heading - 0.5).abs() < 0.001, "heading {}", entry.pose.heading);
 
     let mut stale = Vec::new();
     Move { net: ack_a.player_id, seq: 1, time: 101, pose: wire_pose(99.0) }.encode(&mut stale).unwrap();

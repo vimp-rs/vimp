@@ -84,6 +84,7 @@ pub struct V3Client {
     move_seq: u32,
     last_ping: Option<u64>,
     pings: u32,
+    snapshot_entries: Vec<SnapshotEntry>,
     out: Vec<Vec<u8>>,
 }
 
@@ -102,6 +103,7 @@ impl V3Client {
             move_seq: 0,
             last_ping: None,
             pings: 0,
+            snapshot_entries: Vec::new(),
             out: Vec::new(),
         }
     }
@@ -120,6 +122,10 @@ impl V3Client {
 
     pub fn last_move_seq(&self) -> u32 {
         self.move_seq
+    }
+
+    pub fn take_snapshot_entries(&mut self) -> Vec<SnapshotEntry> {
+        std::mem::take(&mut self.snapshot_entries)
     }
 
     pub fn queued(&self) -> usize {
@@ -162,6 +168,7 @@ impl V3Client {
                 self.last_snapshot_tick = Some(view.tick());
                 for entry in view.iter() {
                     self.remotes.insert(entry.net, entry);
+                    self.snapshot_entries.push(entry);
                 }
                 self.snapshots_received += 1;
                 true
@@ -312,6 +319,13 @@ impl ClientCore {
         match &mut self.state {
             State::Legacy(legacy) => Some(legacy.as_mut()),
             _ => None,
+        }
+    }
+
+    pub fn take_v3_snapshot_entries(&mut self) -> Vec<SnapshotEntry> {
+        match &mut self.state {
+            State::V3(v3) => v3.take_snapshot_entries(),
+            _ => Vec::new(),
         }
     }
 
@@ -527,6 +541,11 @@ mod tests {
         assert_eq!(v3.remotes.len(), 2);
         assert_eq!(v3.remotes[&2].pose.pos[0], 1.0);
         assert_eq!(v3.remotes[&3].time, 101);
+        let drained = client.take_v3_snapshot_entries();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].net, 2);
+        assert_eq!(drained[1].net, 3);
+        assert!(client.take_v3_snapshot_entries().is_empty());
 
         let older_entries = vec![SnapshotEntry { net: 2, time: 90, pose: from_legacy_pose(&sample_pose(99.0)) }];
         let mut older = Vec::new();
@@ -534,11 +553,13 @@ mod tests {
         assert!(!client.on_datagram(&older, 60));
         assert_eq!(client.v3().unwrap().remotes[&2].pose.pos[0], 1.0);
         assert_eq!(client.v3().unwrap().snapshots_received, 1);
+        assert!(client.take_v3_snapshot_entries().is_empty());
 
         let mut duplicate = Vec::new();
         encode_snapshot(10, 0, &older_entries, &mut duplicate).unwrap();
         assert!(!client.on_datagram(&duplicate, 70));
         assert_eq!(client.v3().unwrap().last_snapshot_tick, Some(10));
+        assert!(client.take_v3_snapshot_entries().is_empty());
     }
 
     #[test]
@@ -666,13 +687,13 @@ mod tests {
     fn wire_and_legacy_pose_conversion_roundtrips_fields() {
         let legacy = sample_pose(12.0);
         let wire = from_legacy_pose(&legacy);
-        assert_eq!(wire.heading, legacy.heading);
+        assert!((wire.heading - legacy.heading.to_radians()).abs() < 1e-6);
         assert_eq!(wire.rot, legacy.rot);
         assert_eq!(wire.flags, legacy.flags);
         let back = to_legacy_pose(&wire);
         assert_eq!(back.pos, legacy.pos);
         assert_eq!(back.vel, legacy.vel);
-        assert_eq!(back.heading, legacy.heading);
+        assert!((back.heading - legacy.heading).abs() < 1e-5);
         assert_eq!(back.rot, legacy.rot);
         assert_eq!(back.flags, legacy.flags);
         assert_eq!(back.spin, None);
