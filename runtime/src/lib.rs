@@ -16,8 +16,11 @@ pub mod resources;
 pub mod resource_settings;
 pub mod roster;
 pub mod runtime;
+pub mod screenproj;
+pub mod server_endpoint;
 pub mod serverlist;
 pub mod serverui;
+pub mod syncrates;
 pub mod taskgate;
 pub mod transport;
 pub mod typing;
@@ -63,6 +66,15 @@ pub use runtime::{ClientRuntime, ConnectionState, JoinProgress, Protocol, Runtim
 pub use resources::Resources;
 pub use resource_settings::{Registry as ResourceSettings, Row as SettingRow, KVP_PREFIX as SETTING_KVP_PREFIX};
 pub use serverui::{Off, Part};
+pub use screenproj::{
+    in_picture as screen_in_picture, judge as screen_judge, well_inside as screen_well_inside, Health as ScreenHealth,
+    State as ScreenState,
+};
+pub use server_endpoint::numeric as endpoint_numeric;
+pub use syncrates::{
+    due as sync_due, list as sync_rate_list, number as sync_rate_number, read as read_sync_rates, Rates as SyncRates,
+    Spec as SyncRateSpec, KINDS as SYNC_RATE_KINDS,
+};
 pub use serverlist::{
     list_command, order as order_servers, parse as parse_servers, play_command, quote_arg, title as server_title,
     value as server_value, Server as ListedServer,
