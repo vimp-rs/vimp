@@ -8,6 +8,7 @@ pub mod playback;
 pub mod profiler;
 pub mod resmon;
 pub mod resources;
+pub mod resource_settings;
 pub mod roster;
 pub mod runtime;
 pub mod serverlist;
@@ -39,6 +40,7 @@ pub use resmon::{
 pub use roster::Entry;
 pub use runtime::{ClientRuntime, ConnectionState, JoinProgress, Protocol, RuntimeConfig, RuntimeEvent};
 pub use resources::Resources;
+pub use resource_settings::{Registry as ResourceSettings, Row as SettingRow, KVP_PREFIX as SETTING_KVP_PREFIX};
 pub use serverui::{Off, Part};
 pub use serverlist::{
     list_command, order as order_servers, parse as parse_servers, play_command, quote_arg, title as server_title,
