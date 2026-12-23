@@ -36,6 +36,7 @@ pub enum RuntimeEvent {
     ServerUiChanged { off: Off },
     ResmonAnswer { status: u8 },
     ResmonUnreadable { bytes: usize },
+    Devtools { allowed: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +344,10 @@ impl ClientRuntime {
                 } else {
                     self.events.push(RuntimeEvent::ResmonUnreadable { bytes: body.len() });
                 }
+            }
+            blob::KIND_DEVTOOLS => {
+                let allowed = body.first() == Some(&1);
+                self.events.push(RuntimeEvent::Devtools { allowed });
             }
             _ => {}
         }

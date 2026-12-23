@@ -1620,6 +1620,11 @@ mod tests {
         assert!(rt.on_datagram(&frame, 1));
         let a = host.run_console_line("nui_devtools", 0, &mut rt, &mut env);
         assert_eq!(replies(&a), vec!["R:nui_devtools: asking this server (vimp.nui_devtools)..."]);
+        let out = rt.tick(2, None);
+        let asked = out.iter().filter_map(|d| Msg::decode(d)).any(|m| {
+            matches!(m, Msg::Rel { item: Item::Blob { kind, .. }, .. } if kind == blob::KIND_DEVTOOLS_ASK)
+        });
+        assert!(asked);
 
         let mut no_server = ClientRuntime::new(RuntimeConfig::new("Ana"));
         env.devtools.set(false);

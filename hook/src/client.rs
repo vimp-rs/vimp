@@ -228,7 +228,7 @@ impl ClientShell {
         outcome
     }
 
-    pub fn feed_events(&mut self, events: Vec<RuntimeEvent>, now: u64) {
+    pub fn feed_events(&mut self, events: Vec<RuntimeEvent>, now: u64, env: &mut dyn HostEnv) {
         self.ui.now = now;
         for event in events {
             match event {
@@ -277,6 +277,15 @@ impl ClientShell {
                 RuntimeEvent::ResmonAnswer { .. } => {}
                 RuntimeEvent::ResmonUnreadable { bytes } => {
                     self.console.warning(&format!("resmon: unreadable answer ({bytes} bytes)"));
+                }
+                RuntimeEvent::Devtools { allowed } => {
+                    if !allowed {
+                        self.console.warning("nui_devtools: this server turns DevTools off (vimp_nui_devtools off; vimp.nui_devtools allows them)");
+                    } else if env.nui_devtools() {
+                        self.console.output("opening NUI DevTools window...");
+                    } else {
+                        self.console.warning("no NUI window running yet (join a server with a resource page first)");
+                    }
                 }
             }
         }
@@ -327,7 +336,7 @@ impl ClientShell {
         match self.link.poll(now, pose.as_ref()) {
             Ok(step) => {
                 self.last_net_error = None;
-                self.feed_events(step.events, now);
+                self.feed_events(step.events, now, env);
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -563,14 +572,23 @@ mod tests {
                 RuntimeEvent::RosterUpdated { players: 2, first: true },
                 RuntimeEvent::RosterUnreadable { bytes: 3 },
                 RuntimeEvent::ResmonUnreadable { bytes: 5 },
+                RuntimeEvent::Devtools { allowed: true },
+                RuntimeEvent::Devtools { allowed: false },
             ],
             20,
+            &mut env,
         );
         let texts = console_texts(&s);
         assert!(texts.iter().any(|(k, t)| *k == ConsoleKind::Log && t == "connected: player #7 (v3)"), "{texts:?}");
         assert!(texts.iter().any(|(k, t)| *k == ConsoleKind::Log && t == "players: 2 in the server"), "{texts:?}");
         assert!(texts.iter().any(|(k, t)| *k == ConsoleKind::Warning && t == "players list unreadable (3 bytes)"), "{texts:?}");
         assert!(texts.iter().any(|(k, t)| *k == ConsoleKind::Warning && t == "resmon: unreadable answer (5 bytes)"), "{texts:?}");
+        assert!(texts.iter().any(|(k, t)| *k == ConsoleKind::Warning && t == "no NUI window running yet (join a server with a resource page first)"), "{texts:?}");
+        assert!(texts.iter().any(|(k, t)| *k == ConsoleKind::Warning && t == "nui_devtools: this server turns DevTools off (vimp_nui_devtools off; vimp.nui_devtools allows them)"), "{texts:?}");
+        env.devtools.set(true);
+        s.feed_events(vec![RuntimeEvent::Devtools { allowed: true }], 21, &mut env);
+        let texts = console_texts(&s);
+        assert!(texts.iter().any(|(k, t)| *k == ConsoleKind::Output && t == "opening NUI DevTools window..."), "{texts:?}");
         assert_eq!(s.ui.chat.len(), 2);
         assert_eq!(s.ui.chat[0].name, "");
         assert_eq!(s.ui.chat[0].body, "Welcome");
@@ -582,11 +600,11 @@ mod tests {
         assert!(s.ui.roster_on);
         assert_eq!(s.ui.chat[0].born, 20);
 
-        s.feed_events(vec![RuntimeEvent::Closed], 25);
+        s.feed_events(vec![RuntimeEvent::Closed], 25, &mut env);
         assert!(!s.ui.roster_on);
         let texts = console_texts(&s);
         assert!(texts.iter().any(|(k, t)| *k == ConsoleKind::Warning && t == "disconnected from the server"), "{texts:?}");
-        s.feed_events(vec![RuntimeEvent::Refused { reason: "full".into(), detail: Some("48/48".into()) }], 30);
+        s.feed_events(vec![RuntimeEvent::Refused { reason: "full".into(), detail: Some("48/48".into()) }], 30, &mut env);
         let texts = console_texts(&s);
         assert!(texts.iter().any(|(k, t)| *k == ConsoleKind::Warning && t == "refused by the server: full (48/48)"), "{texts:?}");
 
@@ -603,7 +621,7 @@ mod tests {
         let mut env = TestEnv::new();
         s.link.runtime_mut().set_server_chat_json(r#"{"vimpChat":{"commands":["passive"]}}"#);
         assert!(!s.open_chat(0));
-        s.feed_events(vec![RuntimeEvent::Connected { protocol: Protocol::V3, player_id: 7 }], 0);
+        s.feed_events(vec![RuntimeEvent::Connected { protocol: Protocol::V3, player_id: 7 }], 0, &mut env);
         assert!(s.chat.open(10));
         let mods = ChatMods::default();
         for ch in "/pa".chars() {

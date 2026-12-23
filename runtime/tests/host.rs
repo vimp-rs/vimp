@@ -192,6 +192,14 @@ fn legacy_runtime_assembles_split_roster_chat_convar_and_resmon_blobs() {
     )), "{events:?}");
     assert!(!rt.server_ui().is_off(Part::Badge));
 
+    send_blob(&mut rt, blob::KIND_DEVTOOLS, &[1]);
+    let events = rt.take_events();
+    assert!(events.contains(&RuntimeEvent::Devtools { allowed: true }), "{events:?}");
+    send_blob(&mut rt, blob::KIND_DEVTOOLS, &[0]);
+    assert!(rt.take_events().contains(&RuntimeEvent::Devtools { allowed: false }));
+    send_blob(&mut rt, blob::KIND_DEVTOOLS, &[]);
+    assert!(rt.take_events().contains(&RuntimeEvent::Devtools { allowed: false }));
+
     assert!(rt.resmon_mut().command(None).starts_with("resmon: on"));
     let usage = [
         blob::ResUsage { name: "chat".into(), ms_per_s: 0.5, peak_ms: 0.25, mem_kb: 312 },
@@ -235,6 +243,17 @@ fn v3_runtime_sends_hello_requests_and_gates_blobs_on_gameplay_feature() {
         e,
         RuntimeEvent::ServerUiChanged { off } if off.is_off(Part::Chat)
     )), "{events:?}");
+
+    let mut devtools_frame = Vec::new();
+    Reliable {
+        ack_upto: 0,
+        ack_mask: 0,
+        items: vec![(2, WireItem::Blob { kind: blob::KIND_DEVTOOLS, more: false, data: vec![1] })],
+    }
+    .encode(&mut devtools_frame)
+    .unwrap();
+    assert!(rt.on_datagram(&devtools_frame, 21));
+    assert!(rt.take_events().contains(&RuntimeEvent::Devtools { allowed: true }));
 
     let mut limited = connect_fake_v3(FEATURE_SNAPSHOT_V3, 0);
     assert_eq!(limited.send_chat("hi"), Err(SendError::Unsupported));
