@@ -1039,8 +1039,18 @@ impl Host {
         let range = env.range_players();
         let mut positions: BTreeMap<u16, Option<[f32; 3]>> = BTreeMap::new();
         let mut all: BTreeMap<u16, String> = runtime.roster().clone();
+        for p in runtime.world().players() {
+            if p.kind == vimp_ui::PLAYER_KIND && p.net != vimp_ui::MIRROR_ID && !p.name.is_empty() {
+                all.insert(p.net, p.name.clone());
+            }
+            if let Some(pose) = p.last_pose() {
+                positions.insert(p.net, Some(pose.pos));
+            }
+        }
         for p in &range {
-            positions.insert(p.id, p.pos);
+            if p.pos.is_some() || !positions.contains_key(&p.id) {
+                positions.insert(p.id, p.pos);
+            }
             if !p.name.is_empty() {
                 all.insert(p.id, p.name.clone());
             }
@@ -1632,6 +1642,61 @@ mod tests {
         assert!(a.iter().any(|x| matches!(x, HostAction::Log(t) if t == "chat: sent 9 bytes")));
         assert!(notes(&a).is_empty());
         assert_eq!(chat_sent(&mut rt, 20), vec!["/me waves"]);
+    }
+
+    #[test]
+    fn players_list_uses_runtime_world_poses_and_env_overrides() {
+        let mut host = Host::new();
+        let mut rt = legacy_runtime(5);
+        let rel = Msg::Rel {
+            seq: 1,
+            item: Item::Entity { net: 9, owner: 9, kind: vimp_ui::PLAYER_KIND, local: 0 },
+        }
+        .encode();
+        assert!(rt.on_datagram(&rel, 6));
+        let legacy_pose = vimp_proto::Pose {
+            pos: [30.0, 40.0, 0.0],
+            heading: 0.0,
+            vel: [0.0; 3],
+            flags: 0,
+            rot: [0.0, 0.0],
+            spin: None,
+        };
+        let snapshot = Msg::snapshot_with_ack(1, &[vimp_proto::Moved { net: 9, t: 5000, pose: legacy_pose }], None);
+        assert!(rt.on_datagram(&snapshot, 7));
+        let identity = Msg::Rel {
+            seq: 2,
+            item: Item::Node {
+                net: 9,
+                node: vimp_proto::NODE_IDENTITY,
+                version: 1,
+                data: b"Ben".to_vec(),
+            },
+        }
+        .encode();
+        assert!(rt.on_datagram(&identity, 7));
+        let body = blob::players([(9u16, "Ben")]);
+        for (i, item) in blob::split(roster::KIND_PLAYERS, &body).into_iter().enumerate() {
+            let frame = Msg::Rel { seq: 3 + i as u32, item }.encode();
+            assert!(rt.on_datagram(&frame, 8));
+        }
+        let _ = rt.take_events();
+        let mut env = MockEnv::new();
+        env.player.replace(Some(PlayerState { pos: [0.0; 3], heading_rad: 0.0, alive: true }));
+
+        let a = host.run_chat_line("/players", 0, &mut rt, &mut env);
+        let n = notes(&a);
+        assert_eq!(n[0], ("players".into(), "2 players in the server".into(), Tone::Aqua));
+        assert_eq!(n[1].1, "#5 Ana (you) \u{00b7} #9 Ben 50 m");
+
+        env.range.borrow_mut().push(RangePlayer { id: 9, name: String::new(), pos: None });
+        let a = host.run_chat_line("/players", 0, &mut rt, &mut env);
+        assert_eq!(notes(&a)[1].1, "#5 Ana (you) \u{00b7} #9 Ben 50 m");
+
+        env.range.borrow_mut().clear();
+        env.range.borrow_mut().push(RangePlayer { id: 9, name: String::new(), pos: Some([60.0, 80.0, 0.0]) });
+        let a = host.run_chat_line("/players", 0, &mut rt, &mut env);
+        assert_eq!(notes(&a)[1].1, "#5 Ana (you) \u{00b7} #9 Ben 100 m");
     }
 
     #[test]
