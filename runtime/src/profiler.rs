@@ -4,7 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::nui_profile;
+
 const PAGE: &str = include_str!("../../server/src/profiler.html");
+pub const NUI_HZ: u64 = 1_000_000;
 
 pub const OFF: usize = usize::MAX;
 pub const MAX_SLICES: usize = 300_000;
@@ -429,6 +432,9 @@ fn write_page(dir: &Path, name: &str, text: &str) -> bool {
 
 pub struct Profiler {
     rec: Recorder,
+    nui: nui_profile::Ring,
+    nui_until: Option<u64>,
+    last_nui: bool,
     zero: Instant,
     said: Vec<String>,
     pending_open: Option<PathBuf>,
@@ -444,6 +450,9 @@ impl Profiler {
     pub fn new() -> Self {
         Profiler {
             rec: Recorder::new(),
+            nui: nui_profile::Ring::new(),
+            nui_until: None,
+            last_nui: false,
             zero: Instant::now(),
             said: Vec::new(),
             pending_open: None,
@@ -452,6 +461,26 @@ impl Profiler {
 
     fn now_us(&self) -> u64 {
         self.zero.elapsed().as_micros() as u64
+    }
+
+    pub fn nui_active(&self) -> bool {
+        self.nui_until.is_some()
+    }
+
+    pub fn nui_token(&self) -> u32 {
+        self.nui.active()
+    }
+
+    pub fn nui_now(&self) -> u64 {
+        self.now_us()
+    }
+
+    pub fn nui_push(&self, token: u32, sample: nui_profile::Sample) {
+        self.nui.push(token, sample);
+    }
+
+    pub fn nui_json(&self) -> String {
+        nui_profile::json(&self.nui.trace(), NUI_HZ)
     }
 
     pub fn on(&self) -> bool {
@@ -491,6 +520,13 @@ impl Profiler {
     }
 
     pub fn tick(&mut self) -> Vec<String> {
+        if let Some(until) = self.nui_until {
+            if self.now_us() >= until {
+                self.nui.stop(until);
+                self.nui_until = None;
+                self.said.push("NUI capture complete: profiler view, or profiler save <name>".to_string());
+            }
+        }
         if self.rec.on() {
             let now = self.now_us();
             if self.rec.frame(now) {
@@ -524,6 +560,12 @@ impl Profiler {
             What::Help => help().iter().map(|line| (*line).to_string()).collect(),
             What::Bad => one(ask.bad),
             What::Status => {
+                if self.nui_until.is_some() {
+                    return vec!["Recording: NUI compositor".to_string()];
+                }
+                if self.last_nui {
+                    return vec!["Recording: No; last capture: NUI compositor (profiler view)".to_string()];
+                }
                 let rec = if self.rec.on() {
                     if self.rec.frames_left() > 0 {
                         format!("Recording: Yes ({} frames left)", self.rec.frames_left())
@@ -542,9 +584,21 @@ impl Profiler {
                     ),
                 ]
             }
-            What::Nui => one("profiler nui: the NUI compositor is not available in this client".to_string()),
+            What::Nui => {
+                if self.rec.on() || self.nui_until.is_some() {
+                    return one("A recording is already taking place".to_string());
+                }
+                let now = self.now_us();
+                self.last_nui = true;
+                self.nui.start(now);
+                self.nui_until = Some(now.saturating_add((ask.seconds as u64).saturating_mul(1_000_000)));
+                one(format!(
+                    "Recording the in-frame NUI compositor for {} s: profiler record stop ends it early",
+                    ask.seconds
+                ))
+            }
             What::Start => {
-                if self.rec.on() {
+                if self.rec.on() || self.nui_until.is_some() {
                     return one("A recording is already taking place".to_string());
                 }
                 if !ask.resource.is_empty() && !running.iter().any(|name| name == &ask.resource) {
@@ -554,6 +608,7 @@ impl Profiler {
                     return one("no resources running: join a server first".to_string());
                 }
                 let now = self.now_us();
+                self.last_nui = false;
                 self.rec.start(ask.frames, &ask.resource, now);
                 one(if ask.frames > 0 {
                     format!("Started recording {} frames", ask.frames)
@@ -561,25 +616,33 @@ impl Profiler {
                     "Started recording: profiler record stop ends it".to_string()
                 })
             }
-            What::Stop => one(if self.stop() {
-                "Stopped the recording: profiler view, or profiler save <name>".to_string()
-            } else {
-                "No active recording".to_string()
-            }),
+            What::Stop => {
+                if let Some(until) = self.nui_until.take() {
+                    let now = self.now_us();
+                    self.nui.stop(now.min(until));
+                    return one("Stopped NUI capture: profiler view, or profiler save <name>".to_string());
+                }
+                one(if self.stop() {
+                    "Stopped the recording: profiler view, or profiler save <name>".to_string()
+                } else {
+                    "No active recording".to_string()
+                })
+            }
             What::Save | What::View => {
                 let view = ask.what == What::View;
                 let saved = view && !ask.file.is_empty();
-                if !saved && self.rec.on() {
+                if !saved && (self.rec.on() || self.nui_until.is_some()) {
                     return one("it is still recording: profiler record stop first".to_string());
                 }
-                if !saved && self.rec.empty() {
+                if !saved && !self.last_nui && self.rec.empty() {
                     return one("nothing recorded yet: profiler record <frames> or profiler nui".to_string());
                 }
                 if dir.as_os_str().is_empty() {
                     return one("profiler: LOCALAPPDATA is not set".to_string());
                 }
                 if !view {
-                    let ok = write_page(dir, &ask.file, &self.json());
+                    let trace = if self.last_nui { self.nui_json() } else { self.json() };
+                    let ok = write_page(dir, &ask.file, &trace);
                     return one(if ok {
                         format!("Saved: {}", dir.join(&ask.file).display())
                     } else {
@@ -598,7 +661,7 @@ impl Profiler {
                         }
                     }
                 } else {
-                    self.json()
+                    if self.last_nui { self.nui_json() } else { self.json() }
                 };
                 if !write_page(dir, "view.html", &page(PAGE, &json)) {
                     return one("profiler view: the page cannot be written".to_string());
@@ -917,13 +980,17 @@ mod tests {
     }
 
     #[test]
-    fn profiler_controller_reports_nui_unavailable_bad_commands_and_missing_dir() {
+    fn profiler_controller_reports_bad_commands_missing_dir_and_idle_status() {
         let dir = Path::new("");
         let running = vec!["chat".to_string()];
         let mut p = Profiler::new();
         assert_eq!(
-            p.command(&words("profiler nui 5"), dir, &running),
-            ["profiler nui: the NUI compositor is not available in this client"]
+            p.command(&words("profiler status"), dir, &running),
+            ["Recording: No", "Buffer: 0 events over 0 frames"]
+        );
+        assert_eq!(
+            p.command(&words("profiler record stop"), dir, &running),
+            ["No active recording"]
         );
         assert_eq!(
             p.command(&words("profiler dance"), dir, &running),
@@ -944,5 +1011,144 @@ mod tests {
             p.command(&words("profiler save empty"), dir, &running),
             ["profiler: LOCALAPPDATA is not set"]
         );
+        assert_eq!(
+            p.command(&words("profiler view"), dir, &running),
+            ["profiler: LOCALAPPDATA is not set"]
+        );
+    }
+
+    #[test]
+    fn profiler_nui_captures_samples_until_the_deadline_or_stop() {
+        let dir = std::env::temp_dir().join(format!("vimp-nui-prof-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let running = vec!["chat".to_string()];
+        let cmd = |p: &mut Profiler, line: &str| p.command(&words(line), &dir, &running);
+        let mut p = Profiler::new();
+        assert_eq!(
+            cmd(&mut p, "profiler nui 2"),
+            ["Recording the in-frame NUI compositor for 2 s: profiler record stop ends it early"]
+        );
+        assert!(p.nui_active());
+        let token = p.nui_token();
+        assert_ne!(token, 0);
+        assert_eq!(cmd(&mut p, "profiler status"), ["Recording: NUI compositor"]);
+        assert_eq!(cmd(&mut p, "profiler nui 2"), ["A recording is already taking place"]);
+        assert_eq!(cmd(&mut p, "profiler record 5"), ["A recording is already taking place"]);
+        assert_eq!(
+            cmd(&mut p, "profiler save x"),
+            ["it is still recording: profiler record stop first"]
+        );
+        let now = p.nui_now();
+        for i in 0..4u64 {
+            let begin = now + i * 1000;
+            let fresh = i % 2 == 0;
+            p.nui_push(
+                token,
+                nui_profile::Sample {
+                    begin,
+                    entered: begin + 10,
+                    take: begin + 5,
+                    published: begin - 20,
+                    copy_begin: begin + 15,
+                    copy_end: begin + 20,
+                    texture_begin: begin + 12,
+                    texture_end: begin + 14,
+                    record_begin: begin + 20,
+                    submit: begin + 30,
+                    present: begin + 35,
+                    end: begin + 40,
+                    bytes: if fresh { 640 } else { 0 },
+                    generation: 1,
+                    serial: i as u32 + 1,
+                    coalesced: if i == 3 { 2 } else { 0 },
+                    hr: 0,
+                    replaced_before_draw: i == 2,
+                    result: if fresh {
+                        nui_profile::Result::Fresh
+                    } else {
+                        nui_profile::Result::Repeat
+                    },
+                },
+            );
+        }
+        p.nui_push(
+            token,
+            nui_profile::Sample {
+                begin: now,
+                result: nui_profile::Result::Ignore,
+                ..nui_profile::Sample::default()
+            },
+        );
+        assert_eq!(
+            cmd(&mut p, "profiler record stop"),
+            ["Stopped NUI capture: profiler view, or profiler save <name>"]
+        );
+        assert!(!p.nui_active());
+        assert_eq!(p.nui_token(), 0);
+        assert_eq!(
+            cmd(&mut p, "profiler status"),
+            ["Recording: No; last capture: NUI compositor (profiler view)"]
+        );
+        let saved = cmd(&mut p, "profiler save compositor");
+        assert!(saved[0].starts_with("Saved: "), "{saved:?}");
+        let json = fs::read_to_string(dir.join("compositor.json")).unwrap();
+        assert!(json.contains("\"samples\":4"), "{json}");
+        assert!(json.contains("\"fresh\":2,\"repeat\":2"), "{json}");
+        assert!(json.contains("\"coalesced\":2"), "{json}");
+        assert!(json.contains("\"replaced_before_draw\":1"), "{json}");
+        assert!(json.contains("\"page_bytes\":1280"), "{json}");
+        assert!(json.contains("NUI compositor (CPU)"), "{json}");
+        assert!(json.contains("\"name\":\"NUI before Present\",\"cat\":\"nui\""), "{json}");
+        assert!(json.contains("\"name\":\"Ensure page texture\",\"cat\":\"nui\""), "{json}");
+        assert!(json.contains("\"name\":\"CPU page copy\",\"cat\":\"nui\""), "{json}");
+        assert!(json.contains("\"name\":\"Record and submit\",\"cat\":\"nui\""), "{json}");
+        assert!(json.contains("\"name\":\"DXGI Present call\",\"cat\":\"nui\""), "{json}");
+        let view = cmd(&mut p, "profiler view");
+        assert!(view[0].starts_with("Opening the recording in your browser"), "{view:?}");
+        let page_path = p.take_pending_open().unwrap();
+        assert_eq!(page_path, dir.join("view.html"));
+        let html = fs::read_to_string(&page_path).unwrap();
+        assert!(html.contains("NUI compositor (CPU)") && !html.contains(PAGE_MARK), "{html}");
+        assert_eq!(html.matches("</script>").count(), 1);
+
+        assert_eq!(
+            cmd(&mut p, "profiler nui 1"),
+            ["Recording the in-frame NUI compositor for 1 s: profiler record stop ends it early"]
+        );
+        let second = p.nui_token();
+        p.nui_push(
+            second,
+            nui_profile::Sample {
+                begin: p.nui_now(),
+                result: nui_profile::Result::Fresh,
+                ..nui_profile::Sample::default()
+            },
+        );
+        p.nui_until = Some(p.now_us());
+        assert_eq!(
+            p.tick(),
+            ["NUI capture complete: profiler view, or profiler save <name>"]
+        );
+        assert!(!p.nui_active());
+        assert!(p.nui_json().contains("\"fresh\":1"), "{}", p.nui_json());
+        assert!(p.tick().is_empty());
+
+        assert_eq!(
+            cmd(&mut p, "profiler record start"),
+            ["Started recording: profiler record stop ends it"]
+        );
+        assert_eq!(
+            cmd(&mut p, "profiler status"),
+            ["Recording: Yes", "Buffer: 0 events over 0 frames"]
+        );
+        assert_eq!(
+            cmd(&mut p, "profiler record stop"),
+            ["Stopped the recording: profiler view, or profiler save <name>"]
+        );
+        assert_eq!(
+            cmd(&mut p, "profiler save fresh"),
+            ["nothing recorded yet: profiler record <frames> or profiler nui"]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

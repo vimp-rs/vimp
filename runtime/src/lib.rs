@@ -3,6 +3,7 @@ pub mod chatcmd;
 pub mod config;
 pub mod host;
 pub mod netlost;
+pub mod nui_profile;
 pub mod playback;
 pub mod profiler;
 pub mod resmon;
@@ -25,6 +26,10 @@ pub use host::{
     RangePlayer, SettingKind, SettingSpec, Tone, CONSOLE_SPECS, SETTINGS,
 };
 pub use netlost::{LostBox, Out as NetLostOut, Watch as NetLostWatch, DROPPED_SHOW_MS};
+pub use nui_profile::{
+    coalesced as nui_coalesced, json as nui_json, Ring as NuiRing, Result as NuiResult, Sample as NuiSample,
+    Trace as NuiTrace,
+};
 pub use playback::{tdiff, PoseTimeline};
 pub use profiler::{profile_dir, Profiler, Recorder};
 pub use resmon::{
