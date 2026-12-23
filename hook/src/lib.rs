@@ -1,13 +1,25 @@
-pub mod pattern;
-pub mod pe;
-
+pub mod api;
 #[cfg(windows)]
 pub mod detour;
+pub mod exports;
+pub mod fiber;
+pub mod input;
+pub mod log;
+pub mod natives;
+pub mod overlay;
+pub mod pattern;
+pub mod pe;
+pub mod plugin;
 #[cfg(windows)]
 pub mod process;
+pub mod schedule;
+#[cfg(windows)]
+pub mod session;
+#[cfg(windows)]
+pub mod spawn;
 
-pub mod natives;
-
+pub use api::{Entity, KeyboardHandler, Object, Ped, ScriptMain, Vehicle, Vector3, VhPad};
+pub use detour::{DetourError, RawDetour};
 pub use natives::{scan_native_handlers, Invoker, NativeContext, NativeHandler, ScanError};
 pub use pattern::{Pattern, PatternError};
 pub use pe::{Export, PeError, PeImage, Section};

@@ -1,0 +1,793 @@
+use crate::api::{
+    KeyboardHandler, ScriptMain, VhPad, GET_FRAME_COUNT, GET_ID_OF_THIS_THREAD, HOOK_VERSION,
+    KNOWN_BUILD, NATIVE_RET_CELLS, PLAYER_PED_ID,
+};
+use crate::detour::RawDetour;
+use crate::fiber::{self, ScriptRegistry};
+use crate::input::{self, BlockState, PadPoller};
+use crate::natives::{self, Invoker, NativeContext, NativeHandler};
+use crate::overlay::OverlayState;
+use crate::pe::PeImage;
+use crate::plugin::{self, Plugin};
+use crate::schedule::ThreadElection;
+use std::cell::UnsafeCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
+use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
+    TH32CS_SNAPMODULE32,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::Threading::{
+    CreateThread, GetCurrentProcessId, GetCurrentThreadId, Sleep,
+};
+
+const IMAGE_PREFIXES: [&str; 3] = ["victory-image-", "darner-image-", "larp-image-"];
+const GAME_PDB: &[u8] = b"game_scarlett_master.pdb";
+const MIN_GAME_IMAGE: usize = 64 << 20;
+const DEBUG_DIRECTORY_INDEX: usize = 6;
+const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
+const DEBUG_DIR_ENTRY_SIZE: usize = 28;
+
+pub struct KeyState {
+    pub was_down: [u8; 256],
+}
+
+impl Default for KeyState {
+    fn default() -> Self {
+        KeyState { was_down: [0; 256] }
+    }
+}
+
+pub struct TickGate {
+    pub last_frame: i64,
+    pub election: ThreadElection,
+    pub report_ticks: u32,
+    pub report_start: u64,
+    pub reports: u32,
+}
+
+impl Default for TickGate {
+    fn default() -> Self {
+        TickGate {
+            last_frame: -1,
+            election: ThreadElection::new(),
+            report_ticks: 0,
+            report_start: 0,
+            reports: 0,
+        }
+    }
+}
+
+pub struct App {
+    pub invoker: Mutex<Invoker>,
+    pub scripts: ScriptRegistry,
+    pub overlay: Mutex<OverlayState>,
+    pub block: BlockState,
+    pub keyboard: Mutex<Vec<KeyboardHandler>>,
+    pub key_state: Mutex<KeyState>,
+    pub pads: Mutex<PadPoller>,
+    pub reload: AtomicBool,
+    pub ticking: AtomicBool,
+    pub tick_thread: AtomicU32,
+    pub hook_dir: RwLock<PathBuf>,
+    pub shadow_root: RwLock<Option<PathBuf>>,
+    pub plugins: Mutex<Vec<Plugin>>,
+    pub generation: AtomicU32,
+    pub game_base: AtomicUsize,
+    pub game_size: AtomicUsize,
+    pub game_build: AtomicU32,
+    pub tick: Mutex<TickGate>,
+}
+
+static APP: OnceLock<App> = OnceLock::new();
+
+pub fn app() -> &'static App {
+    APP.get_or_init(|| App {
+        invoker: Mutex::new(Invoker::new(None)),
+        scripts: ScriptRegistry::new(),
+        overlay: Mutex::new(OverlayState::new()),
+        block: BlockState::new(),
+        keyboard: Mutex::new(Vec::new()),
+        key_state: Mutex::new(KeyState::default()),
+        pads: Mutex::new(PadPoller::new()),
+        reload: AtomicBool::new(false),
+        ticking: AtomicBool::new(false),
+        tick_thread: AtomicU32::new(0),
+        hook_dir: RwLock::new(PathBuf::new()),
+        shadow_root: RwLock::new(None),
+        plugins: Mutex::new(Vec::new()),
+        generation: AtomicU32::new(0),
+        game_base: AtomicUsize::new(0),
+        game_size: AtomicUsize::new(0),
+        game_build: AtomicU32::new(0),
+        tick: Mutex::new(TickGate::default()),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct TickInfo {
+    frame: NativeHandler,
+    thread: NativeHandler,
+    original: NativeHandler,
+}
+
+static TICK_INFO: OnceLock<TickInfo> = OnceLock::new();
+static DETOUR: Mutex<Option<RawDetour>> = Mutex::new(None);
+static STARTED: AtomicBool = AtomicBool::new(false);
+static READY: AtomicBool = AtomicBool::new(false);
+
+struct RetBuf(UnsafeCell<[u64; NATIVE_RET_CELLS]>);
+unsafe impl Sync for RetBuf {}
+static REFUSED_RET: RetBuf = RetBuf(UnsafeCell::new([0; NATIVE_RET_CELLS]));
+
+fn refused_ret() -> *mut u64 {
+    REFUSED_RET.0.get() as *mut u64
+}
+
+pub fn register_script(module: usize, main: ScriptMain) {
+    app().scripts.register(module, main);
+    crate::logf!("script registered by module 0x{module:X}");
+}
+
+pub fn unregister_script(module: usize) {
+    let touched = app().scripts.unregister(module);
+    crate::logf!("script unregistered by module 0x{module:X} ({touched} stopped)");
+}
+
+pub fn script_wait(ms: u32) {
+    if !fiber::set_wake_at(ms as u64) {
+        crate::logf!("scriptWait called outside a script fiber");
+    }
+}
+
+pub fn request_reload() {
+    app().reload.store(true, Ordering::Release);
+}
+
+pub fn native_init(id: u64) {
+    app().invoker.lock().unwrap().init(id);
+}
+
+pub fn native_push64(cell: u64) {
+    app().invoker.lock().unwrap().push64(cell);
+}
+
+pub fn native_call() -> *mut u64 {
+    let app = app();
+    if !fiber::in_script() || unsafe { GetCurrentThreadId() } != app.tick_thread.load(Ordering::Acquire) {
+        crate::logf!("nativeCall refused outside a script fiber");
+        return refused_ret();
+    }
+    let mut invoker = app.invoker.lock().unwrap();
+    let result = invoker.call();
+    result.as_ptr() as *mut u64
+}
+
+pub fn native_exists(id: u64) -> i32 {
+    let invoker = app().invoker.lock().unwrap();
+    i32::from(invoker.native_exists(id))
+}
+
+pub fn keyboard_register(handler: KeyboardHandler) {
+    app().keyboard.lock().unwrap().push(handler);
+}
+
+pub fn keyboard_unregister(handler: KeyboardHandler) {
+    app()
+        .keyboard
+        .lock()
+        .unwrap()
+        .retain(|&entry| !std::ptr::fn_addr_eq(entry, handler));
+}
+
+pub fn block_game_input(what: u32) {
+    app().block.request(what);
+}
+
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn get_pad_state(out: *mut VhPad) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let app = app();
+    let mut pads = app.pads.lock().unwrap();
+    input::poll_pads(&mut pads);
+    let (merged, any) = pads.merged();
+    *out = merged;
+    i32::from(any)
+}
+
+pub fn draw_rect(x: f32, y: f32, w: f32, h: f32, rgba: u32) {
+    app().overlay.lock().unwrap().draw_rect(x, y, w, h, rgba);
+}
+
+pub fn draw_text(text: &str, x: f32, y: f32, size: f32, rgba: u32, align: i32) {
+    app().overlay.lock().unwrap().draw_text(text, x, y, size, rgba, align);
+}
+
+pub fn create_texture(text: &str) -> i32 {
+    if text.is_empty() {
+        return -1;
+    }
+    let relative = text.len() < 2
+        || (text.as_bytes()[1] != b':' && !text.starts_with('\\') && !text.starts_with('/'));
+    let path = if relative {
+        let dir = app().hook_dir.read().unwrap().clone();
+        dir.join(text)
+    } else {
+        PathBuf::from(text)
+    };
+    if !path.exists() {
+        crate::logf!("createTexture: no file {text}");
+        return -1;
+    }
+    app().overlay.lock().unwrap().register_texture(path)
+}
+
+pub fn draw_image(texture: i32, x: f32, y: f32, w: f32, h: f32, opacity: f32) {
+    app().overlay.lock().unwrap().draw_image(texture, x, y, w, h, opacity);
+}
+
+pub fn show_notification(text: &str) {
+    let now = unsafe { GetTickCount64() };
+    app().overlay.lock().unwrap().notify(text, now);
+}
+
+pub fn game_version() -> u32 {
+    app().game_build.load(Ordering::Acquire)
+}
+
+pub fn hook_version() -> u32 {
+    HOOK_VERSION
+}
+
+pub fn game_base() -> *mut c_void {
+    app().game_base.load(Ordering::Acquire) as *mut c_void
+}
+
+pub fn game_image_range() -> Option<(u64, u64)> {
+    let app = app();
+    let base = app.game_base.load(Ordering::Acquire) as u64;
+    let size = app.game_size.load(Ordering::Acquire) as u64;
+    if base == 0 || size == 0 {
+        None
+    } else {
+        Some((base, base.wrapping_add(size)))
+    }
+}
+
+pub fn log_line(text: &str) {
+    crate::logf!("{text}");
+}
+
+fn call_int(handler: NativeHandler) -> i64 {
+    let mut ret = [0u64; 4];
+    let mut ctx = NativeContext {
+        args: std::ptr::null_mut(),
+        ret: ret.as_mut_ptr(),
+        argc: 0,
+        retc: 1,
+    };
+    if natives::invoke_handler(handler, &mut ctx).is_err() {
+        return 0;
+    }
+    ret[0] as u32 as i32 as i64
+}
+
+unsafe extern "system" fn hk_player_ped_id(ctx: *mut NativeContext) {
+    let Some(info) = TICK_INFO.get() else {
+        return;
+    };
+    let argc = if ctx.is_null() { -1 } else { (*ctx).argc };
+    if argc >= 0 && READY.load(Ordering::Acquire) {
+        let app = app();
+        if app
+            .ticking
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            tick_guarded(*info);
+            app.ticking.store(false, Ordering::Release);
+        }
+    }
+    (info.original)(ctx);
+}
+
+fn tick_guarded(info: TickInfo) {
+    let app = app();
+    let frame = call_int(info.frame);
+    if frame == app.tick.lock().unwrap().last_frame {
+        return;
+    }
+    let thread = call_int(info.thread);
+    if thread <= 0 {
+        return;
+    }
+    let now = unsafe { GetTickCount64() };
+    {
+        let mut gate = app.tick.lock().unwrap();
+        if frame == gate.last_frame || !gate.election.observe(frame, thread) {
+            return;
+        }
+        gate.last_frame = frame;
+        if gate.reports < 6 {
+            if gate.report_start == 0 {
+                gate.report_start = now;
+            }
+            gate.report_ticks += 1;
+            if now.saturating_sub(gate.report_start) >= 10_000 {
+                crate::logf!(
+                    "script ticks: {:.1} per second over 10 s, in game script thread {}",
+                    gate.report_ticks as f64 / 10.0,
+                    gate.election.chosen().unwrap_or(-1)
+                );
+                gate.report_ticks = 0;
+                gate.report_start = now;
+                gate.reports += 1;
+            }
+        }
+    }
+    let tid = unsafe { GetCurrentThreadId() };
+    app.tick_thread.store(tid, Ordering::Release);
+    app.invoker.lock().unwrap().set_owner_thread(Some(tid));
+    app.overlay.lock().unwrap().begin();
+    let (edges, reload_key) = {
+        let mut keys = app.key_state.lock().unwrap();
+        let mut pads = app.pads.lock().unwrap();
+        input::poll_edges(&mut keys.was_down, &mut pads)
+    };
+    if !edges.is_empty() {
+        let handlers = app.keyboard.lock().unwrap().clone();
+        for edge in edges {
+            let alt = i32::from(edge.alt);
+            let up = i32::from(!edge.down);
+            for &handler in &handlers {
+                let _ = crate::natives::guard_call(move || unsafe {
+                    handler(edge.vk, 1, edge.scan, 0, alt, up, up);
+                });
+            }
+        }
+    }
+    if reload_key {
+        request_reload();
+    }
+    app.scripts.run_due(now);
+    if app.reload.swap(false, Ordering::AcqRel) {
+        reload_plugins();
+    }
+    let end_now = unsafe { GetTickCount64() };
+    {
+        let mut overlay = app.overlay.lock().unwrap();
+        overlay.append_toasts(end_now);
+        overlay.end_frame();
+    }
+    input::end_frame(&app.block);
+    app.tick_thread.store(0, Ordering::Release);
+}
+
+fn load_plugins() -> usize {
+    let app = app();
+    let dir = app.hook_dir.read().unwrap().clone();
+    let shadow = app.shadow_root.read().unwrap().clone();
+    let pid = unsafe { GetCurrentProcessId() };
+    let generation = app.generation.fetch_add(1, Ordering::AcqRel) + 1;
+    let prepared = plugin::prepare_with_shadow(&dir, shadow.as_deref(), pid, generation);
+    if prepared.is_empty() {
+        crate::logf!("no .asi plugins in {}", dir.display());
+        return 0;
+    }
+    let mut loaded = Vec::new();
+    for (name, path) in prepared {
+        if let Some(plugin) = plugin::load_one(&name, &path) {
+            crate::logf!("plugin {name} loaded");
+            loaded.push(plugin);
+        }
+    }
+    let count = loaded.len();
+    app.plugins.lock().unwrap().extend(loaded);
+    count
+}
+
+fn reload_plugins() {
+    let app = app();
+    let plugins = std::mem::take(&mut *app.plugins.lock().unwrap());
+    let before = plugins.len();
+    for plugin in &plugins {
+        app.scripts.mark_module_dead(plugin.module as usize);
+        app.keyboard.lock().unwrap().retain(|handler| {
+            let address = *handler as usize;
+            !(address >= plugin.lo && address < plugin.hi)
+        });
+    }
+    app.scripts.purge_dead();
+    for plugin in plugins {
+        plugin::free_one(plugin);
+    }
+    crate::logf!("plugins unloaded ({before}), loading them again");
+    let after = load_plugins();
+    show_notification(&format!(
+        "Plugins reloaded: {before} unloaded, {after} loaded"
+    ));
+}
+
+#[derive(Debug, Clone)]
+pub struct GameImage {
+    pub base: usize,
+    pub size: usize,
+    pub name: String,
+    pub build: u32,
+}
+
+pub fn names_game_pdb(image: &[u8]) -> bool {
+    let Ok(pe) = PeImage::parse(image) else {
+        return false;
+    };
+    let opt = pe.nt_offset() + 24;
+    let dir_count = read_u32(image, opt + 108).unwrap_or(0) as usize;
+    if DEBUG_DIRECTORY_INDEX >= dir_count {
+        return false;
+    }
+    let dir = opt + 112 + DEBUG_DIRECTORY_INDEX * 8;
+    let rva = read_u32(image, dir).unwrap_or(0) as usize;
+    let size = read_u32(image, dir + 4).unwrap_or(0) as usize;
+    if rva == 0 || size < DEBUG_DIR_ENTRY_SIZE {
+        return false;
+    }
+    let Some(table) = image.get(rva..rva.saturating_add(size)) else {
+        return false;
+    };
+    for entry in table.as_chunks::<DEBUG_DIR_ENTRY_SIZE>().0 {
+        let kind = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
+        let data_size = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]) as usize;
+        let data_rva = u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]) as usize;
+        if kind != IMAGE_DEBUG_TYPE_CODEVIEW || data_size <= 24 || data_rva == 0 {
+            continue;
+        }
+        let Some(data) = image.get(data_rva..data_rva.saturating_add(data_size)) else {
+            continue;
+        };
+        if &data[..4] != b"RSDS" {
+            continue;
+        }
+        let tail = &data[24..];
+        let end = tail.iter().position(|&byte| byte == 0).unwrap_or(tail.len());
+        let path = &tail[..end];
+        if path.len() >= GAME_PDB.len()
+            && path[path.len() - GAME_PDB.len()..].eq_ignore_ascii_case(GAME_PDB)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn module_name_matches(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    IMAGE_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+}
+
+pub fn find_game_image_with(
+    modules: &[(usize, usize, String)],
+    pdb_check: impl Fn(usize, usize) -> bool,
+) -> Option<GameImage> {
+    let mut best: Option<GameImage> = None;
+    for (base, size, name) in modules {
+        if *base == 0 || *size == 0 {
+            continue;
+        }
+        if !module_name_matches(name) && !pdb_check(*base, *size) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|current| *size > current.size) {
+            best = Some(GameImage {
+                base: *base,
+                size: *size,
+                name: name.clone(),
+                build: 0,
+            });
+        }
+    }
+    best.filter(|image| image.size >= MIN_GAME_IMAGE)
+}
+
+fn find_game_image() -> Option<GameImage> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, 0) };
+    if snapshot.is_null() || snapshot == -1isize as *mut c_void {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+    let mut ok = unsafe { Module32FirstW(snapshot, &mut entry) };
+    while ok != 0 {
+        let end = entry.szModule.iter().position(|&unit| unit == 0).unwrap_or(entry.szModule.len());
+        let name = String::from_utf16_lossy(&entry.szModule[..end]);
+        entries.push((entry.modBaseAddr as usize, entry.modBaseSize as usize, name));
+        ok = unsafe { Module32NextW(snapshot, &mut entry) };
+    }
+    unsafe { CloseHandle(snapshot) };
+    let mut image = find_game_image_with(&entries, |base, size| {
+        if base == 0 || size == 0 {
+            return false;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+        names_game_pdb(bytes)
+    })?;
+    let bytes = unsafe { std::slice::from_raw_parts(image.base as *const u8, image.size) };
+    if let Ok(pe) = PeImage::parse(bytes) {
+        image.build = pe.timestamp();
+    }
+    Some(image)
+}
+
+fn module_from_address(address: *const c_void) -> Option<HMODULE> {
+    let mut module: HMODULE = std::ptr::null_mut();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if ok == 0 || module.is_null() {
+        None
+    } else {
+        Some(module)
+    }
+}
+
+fn module_file_name(module: HMODULE) -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 260];
+    loop {
+        let written = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if written == 0 {
+            return None;
+        }
+        if written < buffer.len() {
+            return Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..written])));
+        }
+        if buffer.len() >= 32768 {
+            return None;
+        }
+        buffer.resize(buffer.len() * 2, 0);
+    }
+}
+
+fn start_inner() {
+    let Some(self_module) = module_from_address(start_inner as *const c_void) else {
+        return;
+    };
+    let Some(module_path) = module_file_name(self_module) else {
+        return;
+    };
+    let hook_dir = module_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    crate::log::open(&hook_dir.join("ViceHook.log"));
+    crate::logf!(
+        "vimp-hook {}.{}.{} (ViceHook SDK 0x{:06X})",
+        HOOK_VERSION >> 16,
+        (HOOK_VERSION >> 8) & 0xFF,
+        HOOK_VERSION & 0xFF,
+        HOOK_VERSION
+    );
+    *app().hook_dir.write().unwrap() = hook_dir.clone();
+    let game = {
+        let mut attempts = 0;
+        loop {
+            if let Some(image) = find_game_image() {
+                break image;
+            }
+            if attempts == 6000 {
+                crate::logf!(
+                    "no game image (module named victory-image-* / darner-image-* / larp-image-* or a RSDS record for game_scarlett_master.pdb) after 10 minutes: staying off"
+                );
+                return;
+            }
+            unsafe { Sleep(100) };
+            attempts += 1;
+        }
+    };
+    crate::logf!(
+        "game image at 0x{:X} ({}), build {}{}",
+        game.base,
+        game.name,
+        game.build,
+        if game.build == KNOWN_BUILD { " (Xbox Series 1.0.2.1)" } else { " (unknown build)" }
+    );
+    let image_bytes = unsafe { std::slice::from_raw_parts(game.base as *const u8, game.size) };
+    let rvas = match natives::scan_native_handlers(image_bytes) {
+        Ok(rvas) => rvas,
+        Err(err) => {
+            crate::logf!("native scan failed: {err}");
+            return;
+        }
+    };
+    let mut handlers: HashMap<u64, NativeHandler> = HashMap::with_capacity(rvas.len());
+    for (id, rva) in &rvas {
+        let address = game.base + *rva as usize;
+        let handler: NativeHandler = unsafe { std::mem::transmute(address as *const u8) };
+        handlers.insert(*id, handler);
+    }
+    crate::logf!("natives bound: {}", handlers.len());
+    let (Some(&ped), Some(&frame), Some(&thread)) = (
+        handlers.get(&PLAYER_PED_ID),
+        handlers.get(&GET_FRAME_COUNT),
+        handlers.get(&GET_ID_OF_THIS_THREAD),
+    ) else {
+        crate::logf!("PLAYER_PED_ID, GET_FRAME_COUNT or GET_ID_OF_THIS_THREAD missing: staying off");
+        return;
+    };
+    {
+        let mut invoker = app().invoker.lock().unwrap();
+        invoker.register_scanned(handlers);
+    }
+    app().game_base.store(game.base, Ordering::Release);
+    app().game_size.store(game.size, Ordering::Release);
+    app().game_build.store(game.build, Ordering::Release);
+    let target = ped as *const u8;
+    let mut detour = match unsafe { RawDetour::new(target, hk_player_ped_id as *const u8) } {
+        Ok(detour) => detour,
+        Err(err) => {
+            crate::logf!("hooking the tick failed: {err}");
+            return;
+        }
+    };
+    let original: NativeHandler = unsafe { std::mem::transmute(detour.trampoline()) };
+    if TICK_INFO
+        .set(TickInfo {
+            frame,
+            thread,
+            original,
+        })
+        .is_err()
+    {
+        crate::logf!("tick hook was already installed");
+        return;
+    }
+    if let Err(err) = detour.enable() {
+        crate::logf!("enabling the tick hook failed: {err}");
+        return;
+    }
+    *DETOUR.lock().unwrap() = Some(detour);
+    crate::logf!(
+        "tick on PLAYER_PED_ID at game+0x{:X}",
+        (target as usize).saturating_sub(game.base)
+    );
+    input::start();
+    let temp = std::env::temp_dir().join("ViceHook");
+    if plugin::install_shadow_hook(&hook_dir, &temp) {
+        plugin::sweep_shadows(&temp);
+        *app().shadow_root.write().unwrap() = Some(temp);
+    }
+    plugin::add_search_directory(&hook_dir);
+    load_plugins();
+    READY.store(true, Ordering::Release);
+    crate::logf!("ready: Insert reloads the plugins");
+}
+
+pub fn start() {
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    start_inner();
+}
+
+extern "system" fn start_thread(_param: *mut c_void) -> u32 {
+    start();
+    0
+}
+
+extern "C" fn init_constructor() {
+    let Some(module) = module_from_address(init_constructor as *const c_void) else {
+        return;
+    };
+    let main_module = unsafe { GetModuleHandleW(std::ptr::null()) };
+    if module == main_module {
+        return;
+    }
+    unsafe {
+        let handle = CreateThread(
+            std::ptr::null(),
+            0,
+            Some(start_thread),
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+        );
+        if !handle.is_null() {
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[used]
+#[link_section = ".CRT$XCU"]
+static INIT: extern "C" fn() = init_constructor;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pe_with_debug(pdb: &str) -> Vec<u8> {
+        let mut data = vec![0u8; 0x4000];
+        data[0..2].copy_from_slice(b"MZ");
+        let nt = 0x80usize;
+        data[0x3C..0x40].copy_from_slice(&(nt as u32).to_le_bytes());
+        data[nt..nt + 4].copy_from_slice(b"PE\0\0");
+        data[nt + 4..nt + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        data[nt + 6..nt + 8].copy_from_slice(&1u16.to_le_bytes());
+        data[nt + 8..nt + 12].copy_from_slice(&0x6AF783D4u32.to_le_bytes());
+        data[nt + 20..nt + 22].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = nt + 24;
+        data[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        data[opt + 56..opt + 60].copy_from_slice(&0x4000u32.to_le_bytes());
+        data[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        let debug_dir = opt + 112 + 6 * 8;
+        data[debug_dir..debug_dir + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[debug_dir + 4..debug_dir + 8].copy_from_slice(&(DEBUG_DIR_ENTRY_SIZE as u32).to_le_bytes());
+        let section = opt + 0xF0;
+        data[section..section + 8].copy_from_slice(b".text\0\0\0");
+        data[section + 8..section + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        let entry = 0x2000usize;
+        data[entry + 12..entry + 16].copy_from_slice(&IMAGE_DEBUG_TYPE_CODEVIEW.to_le_bytes());
+        let payload = 24 + pdb.len() + 1;
+        data[entry + 16..entry + 20].copy_from_slice(&(payload as u32).to_le_bytes());
+        data[entry + 20..entry + 24].copy_from_slice(&0x2400u32.to_le_bytes());
+        data[0x2400..0x2404].copy_from_slice(b"RSDS");
+        data[0x2418..0x2418 + pdb.len()].copy_from_slice(pdb.as_bytes());
+        data
+    }
+
+    #[test]
+    fn pdb_check_matches_case_insensitively_and_ignores_other_images() {
+        let image = pe_with_debug("C:\\build\\game_scarlett_master.pdb");
+        assert!(names_game_pdb(&image));
+        let other = pe_with_debug("C:\\build\\other.pdb");
+        assert!(!names_game_pdb(&other));
+        assert!(!names_game_pdb(&[0u8; 8]));
+        let mut not_rsds = pe_with_debug("C:\\build\\game_scarlett_master.pdb");
+        not_rsds[0x2400] = b'X';
+        assert!(!names_game_pdb(&not_rsds));
+    }
+
+    #[test]
+    fn game_image_choice_prefers_largest_matching_module() {
+        let modules = vec![
+            (0x1000usize, 0x1000usize, "kernel32.dll".to_string()),
+            (0x2000, 64 << 20, "victory-image-abc.dll".to_string()),
+            (0x3000, 96 << 20, "renamed.dll".to_string()),
+            (0x4000, 128 << 20, "larp-image-xyz.dll".to_string()),
+            (0x5000, 200 << 20, "renamed-unrelated.dll".to_string()),
+        ];
+        let found = find_game_image_with(&modules, |base, _| base == 0x3000).unwrap();
+        assert_eq!(found.base, 0x4000);
+        assert_eq!(found.size, 128 << 20);
+        let small = vec![(0x1000usize, 1 << 20, "victory-image-small.dll".to_string())];
+        assert!(find_game_image_with(&small, |_, _| false).is_none());
+    }
+
+    #[test]
+    fn helpers_report_versions_and_base_without_a_started_session() {
+        assert_eq!(hook_version(), HOOK_VERSION);
+        assert_eq!(game_version(), 0);
+        assert!(game_base().is_null());
+    }
+}

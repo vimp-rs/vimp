@@ -190,7 +190,7 @@ mod guard {
         Ok(())
     }
 
-    pub fn call(handler: NativeHandler, ctx: *mut super::NativeContext) -> Result<(), u32> {
+    pub fn call_guarded<F: FnOnce()>(f: F) -> Result<(), u32> {
         install()?;
         let mut context = Box::<CONTEXT>::default();
         let pointer = context.as_mut() as *mut CONTEXT;
@@ -203,11 +203,15 @@ mod guard {
             return Err(code);
         }
         ACTIVE_CONTEXT.with(|active| active.set(pointer));
-        unsafe {
-            handler(ctx);
-        }
+        f();
         ACTIVE_CONTEXT.with(|active| active.set(std::ptr::null_mut()));
         Ok(())
+    }
+
+    pub fn call(handler: NativeHandler, ctx: *mut super::NativeContext) -> Result<(), u32> {
+        call_guarded(|| unsafe {
+            handler(ctx);
+        })
     }
 
     unsafe extern "system" fn vectored_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
@@ -236,12 +240,24 @@ mod guard {
 mod guard {
     use super::NativeHandler;
 
-    pub fn call(handler: NativeHandler, ctx: *mut super::NativeContext) -> Result<(), u32> {
-        unsafe {
-            handler(ctx);
-        }
+    pub fn call_guarded<F: FnOnce()>(f: F) -> Result<(), u32> {
+        f();
         Ok(())
     }
+
+    pub fn call(handler: NativeHandler, ctx: *mut super::NativeContext) -> Result<(), u32> {
+        call_guarded(|| unsafe {
+            handler(ctx);
+        })
+    }
+}
+
+pub fn invoke_handler(handler: NativeHandler, ctx: *mut NativeContext) -> Result<(), u32> {
+    guard::call(handler, ctx)
+}
+
+pub fn guard_call<F: FnOnce()>(f: F) -> Result<(), u32> {
+    guard::call_guarded(f)
 }
 
 pub struct Invoker {
@@ -273,6 +289,10 @@ impl Invoker {
 
     pub fn register_scanned(&mut self, handlers: HashMap<u64, NativeHandler>) {
         self.handlers.extend(handlers);
+    }
+
+    pub fn set_owner_thread(&mut self, owner_thread: Option<u32>) {
+        self.owner_thread = owner_thread;
     }
 
     pub fn len(&self) -> usize {

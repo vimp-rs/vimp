@@ -17,14 +17,23 @@ Clean-break wire protocol 3 plus the legacy v2 bridge. Specification: `docs/PROT
 
 ### `hook/` (`vimp-hook`)
 
-Rust replacement foundation for ViceHook.
+Rust replacement for ViceHook, built as both `cdylib` (`vimp_hook.dll`, 23 C exports matching the ViceHook SDK) and `rlib` for tests.
 
 - `pattern`: byte/nibble/wildcard signature scanner with anchor search.
 - `pe`: mapped PE64 parser, sections, export table, exception directory.
 - `process`: module lookup, readable-region scanner, thread suspension guard.
 - `detour`: `iced-x86` prologue relocation, near trampoline allocation, relative/absolute jump patches, enable/disable/restore with instruction cache flush.
-- `natives`: native handler discovery from the PE exception directory (same signature technique as ViceHook's `scanNatives`), `Invoker` with `nativeInit`/`nativePush64`/`nativeCall` semantics (32 argument cells, 16 result cells, owner-thread check), and a vectored-exception guard that recovers from fatal faults inside native handlers and records the exception code.
-- 25 tests including a live inline detour roundtrip, module scanning, synthetic PE native discovery and access-violation recovery (debug and release).
+- `natives`: native handler discovery from the PE exception directory (same signature technique as ViceHook's `scanNatives`), `Invoker` with `nativeInit`/`nativePush64`/`nativeCall` semantics (32 argument cells, 16 result cells, owner-thread check), and a reusable vectored-exception guard (`guard_call`) that recovers from fatal faults in native handlers, engine calls and guarded memory reads.
+- `schedule`: script-thread election matching ViceHook (`kElectFrames = 60` warmup, `kLostFrames = 90` replacement, tie to the smaller thread id, reload re-election).
+- `fiber`: script registry and Win32 fibers (1 MiB stacks) with cooperative `scriptWait(ms)` wake scheduling, registration from inside a running fiber without deadlock, unregister by module and dead-fiber cleanup.
+- `overlay`: per-frame display list (rect/text/image in normalized coordinates, alpha-0 skip, opacity clamp), texture path registry, max-5 toast queue with 4500 ms lifetime and 400 ms fade.
+- `input`: `BlockState` (per-frame `blockGameInput`, 500 ms lapse), `PadPoller` (4 XInput slots, empty-slot 2 s retry, merged pads with OR buttons / max triggers / furthest stick), gamepad VK mapping with trigger threshold, keyboard edge polling and Insert reload trigger; Windows hooks on `GetAsyncKeyState` and `XInputGetState`.
+- `plugin`: `*.asi` discovery and shadow-copy to `%TEMP%\ViceHook\<pid>-<gen>`, shadow sweep, guarded load with DLL search dirs, `GetModuleFileNameW/A` detours that report the original hook folder for shadowed plugins, and plugin unload/reload with script and keyboard-handler cleanup.
+- `spawn`: object/ped/vehicle create-native cell layouts for build 1.0.2.1, TLS script-program discovery (gs:[0x58] slot scan with vtable/program validation), per-program task type token lookup, strong-handle resolution, pin/unpin engine calls, and up-to-300-frame task completion wait.
+- `session`: `.CRT$XCU` startup thread (skipped when loaded as the main executable), game image discovery (module prefix `victory-image-`/`darner-image-`/`larp-image-` or CodeView PDB `game_scarlett_master.pdb`, >= 64 MiB, largest match), native binding, `PLAYER_PED_ID` detour driving the election, keyboard/pad polling, script fibers, plugin reload, overlay publish, frame-count/thread-id guarded calls, logging.
+- `api` / `exports` / `log`: ABI types (`Entity`, `Vector3`, `VhPad` with layout asserts) and all SDK exports: `scriptRegister`, `scriptUnregister`, `scriptWait`, `nativeInit`, `nativePush64`, `nativeCall`, `nativeExists`, `keyboardHandlerRegister`, `keyboardHandlerUnregister`, `blockGameInput`, `getPadState`, `drawRect`, `drawText`, `createTexture`, `drawImage`, `showNotification`, `spawnObject`, `spawnPed`, `spawnVehicle`, `getGameVersion`, `getHookVersion`, `logLine`, `getGameBase`.
+- 51 unit tests covering the existing scanners/detours, election, fibers (including suspend/resume/unregister and reentrant registration), overlay/toast/alpha math, input block/merge/poller, plugin discovery/shadow/sweep, game image and PDB selection, and spawn cell packing.
+- Not verified inside GTA VI yet: the cdylib builds and exports the SDK table, but in-game tick behavior, Direct2D overlay presentation, SDL3 pad reading under larp, and real spawning still need a live game test.
 
 ### `net/` (`vimp-net`)
 
@@ -66,7 +75,7 @@ Headless Rust replacement for the `ui_kit.h` drawing layer and the `ui.h` view m
 
 ## Planned, not started
 
-- `vimp-hook` cdylib: game entry point, tick hook, script fibers, plugin loading, ViceHook SDK exports for legacy plugins.
+- Overlay presentation backend: Direct2D/DWrite layered click-through window with the font atlas, consuming `vimp-hook`'s display list and `vimp-ui`'s `DrawList`; console toggle; SDL3 pad hooks under larp; per-frame sweeper for tasks that outlive the 300-frame spawn wait.
 - Game-facing client layer: game memory layer, entity sync against the game world, scripting host, resources, voice, hook integration.
 - UI backend: font rasterizer/text atlas, overlay draw adapter (replacing the GDI+ texture publisher), NUI bridge, and wiring `UiState` views to the live client runtime.
 - Server v3 gameplay: move remaining gameplay channels (blobs, events, entities, nodes, chat, voice, resources, scripts) onto v3, then fade out the legacy path.
