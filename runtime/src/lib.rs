@@ -7,6 +7,7 @@ pub mod host;
 pub mod keyheld;
 pub mod kvp_namespace;
 pub mod lobby;
+pub mod mouseblock;
 pub mod netlost;
 pub mod nui_device_diag;
 pub mod nui_frame;
@@ -52,6 +53,11 @@ pub use keyheld::{
     MotionFrame as KeyMotionFrame, Movement as KeyMovement, MOVEMENT_COUNT, MOVEMENT_KEYS,
 };
 pub use lobby::{failure_from_dry_run, Lobby, PressOutcome as LobbyPress, StepOutcome as LobbyStep};
+pub use mouseblock::{
+    button_changes, is_mouse_button_vk, next_for as mouse_next_for, next_of as mouse_next_of,
+    reason as mouse_reason, route_name as mouse_route_name, scrub_buffer, scrub_data, scrub_report,
+    summary as mouse_summary, Chain as MouseChain, Held as MouseHeld,
+};
 pub use netlost::{LostBox, Out as NetLostOut, Watch as NetLostWatch, DROPPED_SHOW_MS};
 pub use nui_profile::{
     coalesced as nui_coalesced, json as nui_json, Ring as NuiRing, Result as NuiResult, Sample as NuiSample,
