@@ -1038,7 +1038,7 @@ mod tests {
             cmd(&mut p, "profiler save x"),
             ["it is still recording: profiler record stop first"]
         );
-        let now = p.nui_now();
+        let now = p.nui_now().max(1000);
         for i in 0..4u64 {
             let begin = now + i * 1000;
             let fresh = i % 2 == 0;

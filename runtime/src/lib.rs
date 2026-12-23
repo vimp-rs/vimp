@@ -5,8 +5,11 @@ pub mod host;
 pub mod keyheld;
 pub mod netlost;
 pub mod nui_profile;
+pub mod pending;
 pub mod playback;
 pub mod profiler;
+pub mod refbudget;
+pub mod resource_draw;
 pub mod resmon;
 pub mod resources;
 pub mod resource_settings;
@@ -14,7 +17,9 @@ pub mod roster;
 pub mod runtime;
 pub mod serverlist;
 pub mod serverui;
+pub mod taskgate;
 pub mod transport;
+pub mod typing;
 pub mod voice;
 pub mod world;
 
@@ -37,8 +42,17 @@ pub use nui_profile::{
     coalesced as nui_coalesced, json as nui_json, Ring as NuiRing, Result as NuiResult, Sample as NuiSample,
     Trace as NuiTrace,
 };
+pub use pending::{pool_use, read_table, Table as PendingTable};
+pub use resource_draw::{
+    command as draw_command, in_range as draw_in_range, Command as DrawCommand, Frame as DrawFrame, Kind as DrawKind,
+};
+pub use taskgate::{block as task_gate_block, Cond as TaskCond, NO as TASK_NO, UNREADABLE as TASK_UNREADABLE, YES as TASK_YES};
+pub use typing::{
+    read as typing_read, shown as typing_shown, write as typing_write, Sender as TypingSender, NODE_TYPING,
+};
 pub use playback::{tdiff, PoseTimeline};
 pub use profiler::{profile_dir, Profiler, Recorder};
+pub use refbudget::{kept as ref_kept, room as ref_room, For as RefFor};
 pub use resmon::{
     local_empty, mem_text, ms_text, read_resmon, server_empty, sort_rows, summarize, ResmonState, Row, TableSummary,
 };
