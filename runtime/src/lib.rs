@@ -31,6 +31,7 @@ pub mod server_endpoint;
 pub mod serverkeys;
 pub mod serverlist;
 pub mod serverui;
+pub mod sessionseal;
 pub mod settings;
 pub mod syncrates;
 pub mod taskgate;
@@ -119,6 +120,11 @@ pub use filecache::{
     Hash as CacheHash, Key as CacheKey,
 };
 pub use kvp_namespace::file as kvp_file;
+pub use sessionseal::{
+    agree as session_agree, hmac as session_hmac, public_key as session_public_key,
+    unwrap_key as session_unwrap_key, wrap_key as session_wrap_key, x25519 as session_x25519,
+    Bytes32 as SessionBytes32, Key as SessionKey, BASE as SESSION_BASE, WRAPPED_LEN as SESSION_WRAPPED_LEN,
+};
 pub use serverkeys::{
     choose as choose_server_key, derive as derive_server_key, hmac as server_key_hmac, listed as server_listed,
     normalize as normalize_server, Choice as ServerKeyChoice,
