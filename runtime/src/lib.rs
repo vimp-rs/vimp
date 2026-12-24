@@ -84,6 +84,7 @@ pub mod resmon;
 pub mod resources;
 pub mod resource_settings;
 pub mod ride;
+pub mod ridesync;
 pub mod roster;
 pub mod scripts;
 pub mod scriptpeds;

@@ -123,7 +123,7 @@ pub fn away(k: &Params, s: &Spot) -> f32 {
     (x * x + y * y).sqrt()
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Ours {
     pub on: u16,
     pub said: Spot,
@@ -209,7 +209,7 @@ impl Ours {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Copy {
     pub at: Spot,
     pub placed: bool,
