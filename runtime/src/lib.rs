@@ -20,6 +20,7 @@ pub mod blip_scale;
 pub mod blip_text;
 pub mod blip_legend;
 pub mod speechlog;
+pub mod syncreport;
 pub mod combat;
 pub mod arm;
 pub mod blend;
