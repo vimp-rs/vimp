@@ -25,6 +25,7 @@ pub mod drops;
 pub mod carry;
 pub mod boom;
 pub mod actionprobe;
+pub mod deformationsync;
 pub mod combat;
 pub mod arm;
 pub mod blend;
