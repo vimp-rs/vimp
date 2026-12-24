@@ -49,6 +49,7 @@ pub mod gait;
 pub mod gamehud;
 pub mod gameview;
 pub mod gear;
+pub mod gearsync;
 pub mod globalblips;
 pub mod grime;
 pub mod grimesync;
