@@ -80,6 +80,7 @@ pub mod pausecalc;
 pub mod paxleave;
 pub mod passenger;
 pub mod pending;
+pub mod pedactivity;
 pub mod plate;
 pub mod playback;
 pub mod player_spawn;
