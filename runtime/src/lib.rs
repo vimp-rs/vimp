@@ -18,6 +18,8 @@ pub mod aimsync;
 pub mod anim;
 pub mod dentpacket;
 pub mod outfit;
+pub mod outfit_metaped;
+pub mod outfitsync;
 pub mod vehstate;
 pub mod vehsync;
 pub mod weaponsync;
