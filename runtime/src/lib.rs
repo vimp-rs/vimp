@@ -132,6 +132,7 @@ pub mod tow;
 pub mod transport;
 pub mod typing;
 pub mod voice;
+pub mod wire;
 pub mod world;
 
 pub use chat::{
