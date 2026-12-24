@@ -47,6 +47,7 @@ pub mod grime;
 pub mod handheld;
 pub mod host;
 pub mod indoors;
+pub mod indoorsync;
 pub mod interp;
 pub mod jitter;
 pub mod keyheld;
