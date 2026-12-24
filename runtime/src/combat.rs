@@ -190,6 +190,10 @@ impl Blame {
         }
     }
 
+    pub fn last_shot(&self) -> Option<(u64, [f32; 3], [f32; 3])> {
+        self.shots.back().map(|s| (s.t, s.from, s.to))
+    }
+
     pub fn shot_at(&self, at: &[f32; 3], now: u64) -> bool {
         self.shots.iter().any(|s| {
             now.wrapping_sub(s.t) <= K_SHOT_BLAME_MS

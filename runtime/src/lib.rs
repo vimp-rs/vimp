@@ -28,6 +28,7 @@ pub mod boom;
 pub mod actionprobe;
 pub mod deformationsync;
 pub mod combat;
+pub mod combatsync;
 pub mod arm;
 pub mod blend;
 pub mod reloadsync;
