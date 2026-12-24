@@ -79,6 +79,7 @@ pub mod playback;
 pub mod player_spawn;
 pub mod profiler;
 pub mod propshare;
+pub mod movedsync;
 pub mod propsync;
 pub mod pushask;
 pub mod refbudget;
