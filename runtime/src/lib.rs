@@ -13,6 +13,7 @@ pub mod crashwatch;
 pub mod crouch;
 pub mod emote;
 pub mod aim;
+pub mod combat;
 pub mod arm;
 pub mod blend;
 pub mod reloadsync;
