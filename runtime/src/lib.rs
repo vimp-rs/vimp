@@ -14,6 +14,7 @@ pub mod crouch;
 pub mod emote;
 pub mod emotesync;
 pub mod aim;
+pub mod aimsync;
 pub mod anim;
 pub mod dentpacket;
 pub mod outfit;
