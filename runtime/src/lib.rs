@@ -18,6 +18,7 @@ pub mod anim;
 pub mod dentpacket;
 pub mod outfit;
 pub mod vehstate;
+pub mod vehsync;
 pub mod blip_scale;
 pub mod blip_text;
 pub mod blip_legend;
