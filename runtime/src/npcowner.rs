@@ -33,7 +33,7 @@ pub fn yields(me: i32, mine: [f32; 3], at: [f32; 3], others: &[Sharer], radius: 
     false
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Sharers {
     seen: BTreeMap<u16, u64>,
 }

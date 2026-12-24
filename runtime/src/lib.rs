@@ -72,6 +72,7 @@ pub mod objsync;
 pub mod natives;
 pub mod netlost;
 pub mod npcowner;
+pub mod npcsync;
 pub mod nui_device_diag;
 pub mod nui_frame;
 pub mod nui_profile;
