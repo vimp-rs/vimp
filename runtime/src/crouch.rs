@@ -423,11 +423,12 @@ mod tests {
         assert_eq!(c.taps, 5);
     }
 
+    #[test]
     fn toggle_follows_head_card_while_crouched() {
         let mut h = Head::default();
         let mut c = Toggle::default();
         let mut t = 1000u64;
-        let mut frame = |h: &mut Head, c: &mut Toggle, off: f32, tap: bool, sprint: bool, speed: f32, t: &mut u64| {
+        let frame = |h: &mut Head, c: &mut Toggle, off: f32, tap: bool, sprint: bool, speed: f32, t: &mut u64| {
             *t += 16;
             let low = h.step_default(off, true, *t);
             c.step(tap, true, sprint, speed, *t, h.have && (h.upright || low), low)
@@ -474,7 +475,7 @@ mod tests {
         let mut h = Head::default();
         let mut c = Toggle::default();
         let mut t = 1000u64;
-        let mut frame = |h: &mut Head, c: &mut Toggle, off: f32, tap: bool, t: &mut u64| {
+        let frame = |h: &mut Head, c: &mut Toggle, off: f32, tap: bool, t: &mut u64| {
             *t += 16;
             let low = h.step_default(off, true, *t);
             c.step(tap, true, false, 0.0, *t, h.have && (h.upright || low), low)
@@ -492,7 +493,7 @@ mod tests {
         let mut h = Head::default();
         let mut c = Toggle::default();
         let mut t = 1000u64;
-        let mut frame = |h: &mut Head, c: &mut Toggle, off: f32, tap: bool, sprint: bool, speed: f32, t: &mut u64| {
+        let frame = |h: &mut Head, c: &mut Toggle, off: f32, tap: bool, sprint: bool, speed: f32, t: &mut u64| {
             *t += 16;
             let low = h.step_default(off, true, *t);
             c.step(tap, true, sprint, speed, *t, h.have && (h.upright || low), low)
