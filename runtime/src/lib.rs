@@ -24,6 +24,7 @@ pub mod syncreport;
 pub mod drops;
 pub mod carry;
 pub mod boom;
+pub mod actionprobe;
 pub mod combat;
 pub mod arm;
 pub mod blend;
