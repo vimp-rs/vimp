@@ -131,6 +131,7 @@ pub mod bodynames;
 pub mod tow;
 pub mod transport;
 pub mod typing;
+pub mod typingsync;
 pub mod voice;
 pub mod wire;
 pub mod world;
