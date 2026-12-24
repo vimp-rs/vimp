@@ -109,6 +109,7 @@ pub mod platesync;
 pub mod tuning_replica;
 pub mod tuning_pace;
 pub mod tuningsync;
+pub mod localplate;
 pub mod pads;
 pub mod mapper;
 pub mod map_heap;
