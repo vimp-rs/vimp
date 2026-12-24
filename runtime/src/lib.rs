@@ -132,6 +132,7 @@ pub mod personal;
 pub mod bodyshape;
 pub mod bodynames;
 pub mod tow;
+pub mod towsync;
 pub mod transport;
 pub mod typing;
 pub mod typingsync;
