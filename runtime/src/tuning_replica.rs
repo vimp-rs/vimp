@@ -188,6 +188,19 @@ pub trait Shop {
     fn apply(&mut self, _now: &Snapshot, _remove: &Hashes, _add: &Hashes) -> Option<&'static str> {
         None
     }
+
+    fn unchanged(&mut self, _before: &Snapshot) -> Option<&'static str> {
+        None
+    }
+
+    fn read(&mut self, _slot: u32, item: &mut u32) -> Option<&'static str> {
+        *item = 0;
+        None
+    }
+
+    fn replace(&mut self, _old: u32, _item: u32) -> Option<&'static str> {
+        None
+    }
 }
 
 pub fn compatible<S: Shop>(shop: &mut S, current: &Equipment, incoming: &Equipment) -> Option<&'static str> {
@@ -281,6 +294,92 @@ pub fn restore<S: Shop>(shop: &mut S, saved: &Equipment) -> Option<&'static str>
         return None;
     }
     shop.apply(&now, &remove, &add)
+}
+
+pub fn snapshot<S: Shop>(shop: &mut S, result: &mut Snapshot) -> Option<&'static str> {
+    let mut slots = Vec::new();
+    if let Some(error) = shop.identity(result) {
+        return Some(error);
+    }
+    if let Some(error) = shop.installed(&mut result.installed) {
+        return Some(error);
+    }
+    result.links_known = shop.links(&mut result.linked_only);
+    if let Some(error) = shop.list(0, &mut slots) {
+        return Some(error);
+    }
+    if slots.len() > K_MAX_SLOTS {
+        return Some("too many tuning slots");
+    }
+    let mut remaining = K_MAX_ITEMS;
+    result.slots.reserve(slots.len());
+    for hash in slots {
+        if hash == 0 {
+            return Some("invalid slot list");
+        }
+        let mut slot = Slot {
+            hash,
+            item: 0,
+            options: Vec::new(),
+        };
+        if let Some(error) = shop.read(hash, &mut slot.item) {
+            return Some(error);
+        }
+        if let Some(error) = shop.list(hash, &mut slot.options) {
+            return Some(error);
+        }
+        if slot.options.len() > remaining {
+            return Some("too many tuning options");
+        }
+        remaining -= slot.options.len();
+        result.slots.push(slot);
+    }
+    if let Some(error) = shop.unchanged(result) {
+        return Some(error);
+    }
+    shop.waiting(&mut result.pending)
+}
+
+pub fn current<S: Shop>(shop: &mut S, slot: u32, item: &mut u32) -> Option<&'static str> {
+    let mut slots = Vec::new();
+    if let Some(error) = shop.list(0, &mut slots) {
+        return Some(error);
+    }
+    if slot == 0 || !contains(&slots, slot) {
+        return Some("slot not on this vehicle");
+    }
+    shop.read(slot, item)
+}
+
+pub fn change<S: Shop>(shop: &mut S, slot: u32, item: u32, submit: bool) -> Option<&'static str> {
+    if !shop.writable() {
+        return Some("not vehicle owner");
+    }
+    let mut old = 0;
+    if let Some(error) = current(shop, slot, &mut old) {
+        return Some(error);
+    }
+    if old == item {
+        return None;
+    }
+    if item != 0 {
+        let mut options = Vec::new();
+        if let Some(error) = shop.list(slot, &mut options) {
+            return Some(error);
+        }
+        if !contains(&options, item) {
+            return Some("part not offered for this slot");
+        }
+    }
+    let mut linked = Vec::new();
+    if shop.links(&mut linked) && contains(&linked, if item != 0 { item } else { old }) {
+        return Some("part requires a preset");
+    }
+    if submit {
+        shop.replace(old, item)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
