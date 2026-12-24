@@ -61,6 +61,7 @@ pub mod luaval;
 pub mod menu;
 pub mod mouseblock;
 pub mod moved;
+pub mod objsync;
 pub mod natives;
 pub mod netlost;
 pub mod npcowner;
