@@ -116,6 +116,7 @@ pub mod slowmo;
 pub mod lookat;
 pub mod vehicle_refit;
 pub mod population;
+pub mod clearworld;
 pub mod phone;
 pub mod pads;
 pub mod mapper;
