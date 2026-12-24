@@ -67,6 +67,7 @@ pub mod nui_surface;
 pub mod nui_surface_generation;
 pub mod pausecalc;
 pub mod paxleave;
+pub mod passenger;
 pub mod pending;
 pub mod plate;
 pub mod playback;
