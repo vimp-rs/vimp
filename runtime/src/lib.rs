@@ -101,6 +101,7 @@ pub mod map_catalog;
 pub mod logtree;
 pub mod concore;
 pub mod integrity;
+pub mod personal;
 pub mod tow;
 pub mod transport;
 pub mod typing;
