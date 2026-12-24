@@ -102,6 +102,8 @@ pub mod logtree;
 pub mod concore;
 pub mod integrity;
 pub mod personal;
+pub mod bodyshape;
+pub mod bodynames;
 pub mod tow;
 pub mod transport;
 pub mod typing;
