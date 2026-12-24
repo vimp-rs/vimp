@@ -522,8 +522,17 @@ impl Host {
                 names.push(s.name.to_string());
             }
         }
-        for c in env.resource_commands() {
-            names.push(c.to_ascii_lowercase());
+        match runtime.scripts() {
+            Some(scripts) => {
+                for c in scripts.command_names() {
+                    names.push(c.to_ascii_lowercase());
+                }
+            }
+            None => {
+                for c in env.resource_commands() {
+                    names.push(c.to_ascii_lowercase());
+                }
+            }
         }
         for c in &runtime.server_chat().commands {
             names.push(c.clone());
@@ -594,7 +603,11 @@ impl Host {
             }
         }
         let mut res = String::new();
-        for c in env.resource_commands() {
+        let names = match runtime.scripts() {
+            Some(scripts) => scripts.command_names(),
+            None => env.resource_commands(),
+        };
+        for c in names {
             res.push(' ');
             res.push_str(&c);
         }
@@ -711,7 +724,11 @@ impl Host {
                     reply(&mut actions, msg);
                 }
                 "profiler" => {
-                    for l in env.profiler(&w) {
+                    let lines = match runtime.scripts() {
+                        Some(scripts) => scripts.profiler_command(&w),
+                        None => env.profiler(&w),
+                    };
+                    for l in lines {
                         reply(&mut actions, l);
                     }
                 }
@@ -776,7 +793,11 @@ impl Host {
                 }
             }
         }
-        if env.run_resource_command(line) {
+        let ran = match runtime.scripts() {
+            Some(scripts) => scripts.command(line),
+            None => env.run_resource_command(line),
+        };
+        if ran {
             return actions;
         }
         let sc = runtime.server_chat().clone();
@@ -839,7 +860,12 @@ impl Host {
             return !chatcmd::has(&srv.commands, "help");
         }
         let route = chatcmd::route(&w, &srv);
-        if route != Route::RunHere && env.run_resource_command(line) {
+        let ran = route != Route::RunHere
+            && match runtime.scripts() {
+                Some(scripts) => scripts.command(line),
+                None => env.run_resource_command(line),
+            };
+        if ran {
             return true;
         }
         match route {

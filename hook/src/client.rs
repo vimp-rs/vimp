@@ -979,6 +979,11 @@ impl ClientShell {
         let actions = self.host.step(now, env);
         let applied = self.apply_actions(actions, now);
         merge_outcome(&mut outcome, applied);
+        if let Some(scripts) = self.link.runtime().scripts() {
+            for line in scripts.profiler_said() {
+                self.console.output(&line);
+            }
+        }
         self.sync_settings();
         self.refresh_names(env);
         self.world_ready = env.world_ready();

@@ -23,6 +23,8 @@ pub mod present;
 pub mod process;
 pub mod schedule;
 #[cfg(windows)]
+pub mod scriptenv;
+#[cfg(windows)]
 pub mod session;
 #[cfg(windows)]
 pub mod spawn;

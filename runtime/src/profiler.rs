@@ -544,6 +544,15 @@ impl Profiler {
         self.pending_open.take()
     }
 
+    pub fn stop_nui_early(&mut self) -> bool {
+        if let Some(until) = self.nui_until.take() {
+            let now = self.now_us();
+            self.nui.stop(now.min(until));
+            return true;
+        }
+        false
+    }
+
     fn stop(&mut self) -> bool {
         if !self.rec.on() {
             return false;

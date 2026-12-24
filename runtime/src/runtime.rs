@@ -9,6 +9,7 @@ use crate::netlost::{LostBox, Out as NetLostOut, Watch};
 use crate::resmon::ResmonState;
 use crate::resources::Resources;
 use crate::roster;
+use crate::scripts::ScriptHost;
 use crate::serverui::{self, Off};
 use crate::world::{RemotePose, RemoteWorld};
 
@@ -120,6 +121,7 @@ pub struct ClientRuntime {
     server_chat: ServerChat,
     resmon: ResmonState,
     resources: Resources,
+    scripts: Option<ScriptHost>,
     last_move_at: Option<u64>,
     last_state: ConnectionState,
     last_player: Option<u16>,
@@ -180,6 +182,7 @@ impl ClientRuntime {
             server_chat: ServerChat::default(),
             resmon: ResmonState::default(),
             resources: Resources::new(),
+            scripts: None,
             last_move_at: None,
             last_state,
             last_player: None,
@@ -361,12 +364,26 @@ impl ClientRuntime {
         &self.resources
     }
 
+    pub fn attach_scripts(&mut self, host: ScriptHost) {
+        self.scripts = Some(host);
+    }
+
+    pub fn scripts(&self) -> Option<&ScriptHost> {
+        self.scripts.as_ref()
+    }
+
     pub fn join_busy(&self, now: u64) -> bool {
-        self.resources.join_busy(now)
+        match &self.scripts {
+            Some(scripts) => scripts.join_busy(),
+            None => self.resources.join_busy(now),
+        }
     }
 
     pub fn join_progress(&self, now: u64) -> JoinProgress {
-        self.resources.join_progress(now)
+        match &self.scripts {
+            Some(scripts) => scripts.join_progress(),
+            None => self.resources.join_progress(now),
+        }
     }
 
     pub fn send_blob(&mut self, kind: u8, body: &[u8]) -> Result<(), SendError> {
@@ -408,12 +425,39 @@ impl ClientRuntime {
         self.server_ui = Off::default();
         self.resmon.reset_server();
         self.resources.reset();
+        if let Some(scripts) = &self.scripts {
+            scripts.reset();
+        }
         self.sent_health = None;
         if let Some(legacy) = self.net.legacy_mut() {
             legacy.hello_net(blob::NET_PLAYER_BASELINE);
         }
-        let _ = self.send_blob(blob::KIND_HELLO_LATENT, &[]);
-        let _ = self.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+        let scripts_hello = self.scripts.as_ref().is_none_or(|scripts| scripts.enabled());
+        if scripts_hello {
+            let _ = self.send_blob(blob::KIND_HELLO_LATENT, &[]);
+            let script_hello = self.scripts.as_ref().map(|scripts| {
+                let caching = scripts.caching();
+                let seal = if caching { scripts.seal_hello() } else { Vec::new() };
+                let js = scripts.javascript();
+                let cs = scripts.csharp() && scripts.cs_allowed();
+                (caching, seal, js, cs)
+            });
+            if let Some((caching, seal, js, cs)) = script_hello {
+                if caching {
+                    if !seal.is_empty() {
+                        let _ = self.send_blob(blob::KIND_HELLO_SEAL, &seal);
+                    }
+                    let _ = self.send_blob(blob::KIND_HELLO_CACHE, &[]);
+                }
+                if js {
+                    let _ = self.send_blob(blob::KIND_HELLO_JS, &[]);
+                }
+                if cs {
+                    let _ = self.send_blob(blob::KIND_HELLO_CS, &[]);
+                }
+            }
+            let _ = self.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+        }
         let _ = self.send_blob(blob::KIND_HELLO_CHAT, &[]);
         let _ = self.send_blob(blob::KIND_HELLO_PLAYERS, &[]);
     }
@@ -473,6 +517,9 @@ impl ClientRuntime {
         self.resmon.reset_server();
         self.resmon.mine.clear();
         self.resources.reset();
+        if let Some(scripts) = &self.scripts {
+            scripts.reset();
+        }
         if had_ui {
             self.events.push(RuntimeEvent::ServerUiChanged { off: Off::default() });
         }
@@ -533,6 +580,9 @@ impl ClientRuntime {
                 }
             }
             blob::KIND_CONVAR => {
+                if let Some(scripts) = &self.scripts {
+                    scripts.on_blob(kind, body);
+                }
                 if let Some((name, value)) = blob::read_convar(body) {
                     self.convars.insert(name, value);
                     let off = {
@@ -557,16 +607,23 @@ impl ClientRuntime {
                 let allowed = body.first() == Some(&1);
                 self.events.push(RuntimeEvent::Devtools { allowed });
             }
-            blob::KIND_FILE
-            | blob::KIND_FILE_REF
+            blob::KIND_EVENT
+            | blob::KIND_FILE
             | blob::KIND_START
             | blob::KIND_STOP
+            | blob::KIND_STATE
             | blob::KIND_HELLO_LATENT
-            | blob::KIND_LATENT => {
-                self.resources.on_blob(kind, body, now);
-                let wants = self.resources.take_outbox();
-                for (kind, body) in wants {
-                    let _ = self.send_blob(kind, &body);
+            | blob::KIND_LATENT
+            | blob::KIND_FILE_REF
+            | blob::KIND_FILE_KEY | blob::KIND_HELLO_SEAL | blob::KIND_FILE_KEY_SEALED | blob::KIND_FILE_SEALED => {
+                if let Some(scripts) = &self.scripts {
+                    scripts.on_blob(kind, body);
+                } else {
+                    self.resources.on_blob(kind, body, now);
+                    let wants = self.resources.take_outbox();
+                    for (kind, body) in wants {
+                        let _ = self.send_blob(kind, &body);
+                    }
                 }
             }
             _ => {}
@@ -694,6 +751,9 @@ impl ClientRuntime {
         let mut out = self.net.tick(now);
         self.sync_state();
         self.step_netlost(now, &mut out);
+        if let Some(scripts) = &self.scripts {
+            scripts.tick();
+        }
         out
     }
 
@@ -737,5 +797,41 @@ impl ClientRuntime {
         let out = self.net.bye();
         self.sync_state();
         out
+    }
+}
+
+#[cfg(test)]
+mod script_host_tests {
+    use super::*;
+    use crate::scripts::env::{NullEnv, ScriptEnv};
+    use std::sync::Arc;
+
+    #[test]
+    fn attached_script_host_handles_resource_blobs_and_resets() {
+        let mut rt = ClientRuntime::new(RuntimeConfig::new("Tester"));
+        let env: Arc<dyn ScriptEnv> = Arc::new(NullEnv);
+        let host = ScriptHost::new(env, "C:\\vimp-test", true);
+        rt.attach_scripts(host);
+        assert!(rt.scripts().is_some());
+        rt.handle_blob(
+            blob::KIND_FILE,
+            &blob::file("demo", "client.lua", b"TriggerServerEvent('ready', 1)"),
+            10,
+        );
+        rt.handle_blob(
+            blob::KIND_START,
+            &blob::start("demo", &["client.lua".to_string()]),
+            12,
+        );
+        let progress = rt.join_progress(20);
+        assert_eq!(progress.resource_count, 1);
+        assert_eq!(progress.started_count, 1);
+        assert_eq!(progress.file_count, 1);
+        rt.handle_blob(blob::KIND_STOP, &blob::stop("demo"), 20);
+        assert_eq!(rt.join_progress(25).started_count, 1);
+        rt.clear_session();
+        let cleared = rt.join_progress(40);
+        assert_eq!(cleared.resource_count, 0);
+        assert_eq!(cleared.started_count, 0);
     }
 }

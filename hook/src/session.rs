@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use vimp_client::menu::Menu;
 use vimp_client::voice::{self, FrameContext, Mode, Scripted};
@@ -99,6 +99,10 @@ pub struct App {
     pub game_build: AtomicU32,
     pub tick: Mutex<TickGate>,
     pub client: Mutex<ClientShell>,
+    pub my_id: AtomicI32,
+    pub input_taken: AtomicBool,
+    pub script_out: Mutex<Vec<(u8, Vec<u8>)>>,
+    pub voice_state_now: Mutex<Option<voice::State>>,
     pub metrics: TextMetrics,
     pub log_cursor: AtomicU64,
     pub fps: AtomicU32,
@@ -373,6 +377,10 @@ pub fn app() -> &'static App {
             game_build: AtomicU32::new(0),
             tick: Mutex::new(TickGate::default()),
             client: Mutex::new(shell),
+            my_id: AtomicI32::new(-1),
+            input_taken: AtomicBool::new(false),
+            script_out: Mutex::new(Vec::new()),
+            voice_state_now: Mutex::new(None),
             metrics,
             log_cursor: AtomicU64::new(0),
             fps: AtomicU32::new(0),
@@ -585,6 +593,33 @@ unsafe extern "system" fn hk_player_ped_id(ctx: *mut NativeContext) {
     (info.original)(ctx);
 }
 
+fn flush_script_blobs(client: &mut ClientShell) {
+    let pending: Vec<(u8, Vec<u8>)> = match app().script_out.lock() {
+        Ok(mut q) => std::mem::take(&mut *q),
+        Err(_) => return,
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let runtime = client.link.runtime_mut();
+    for (kind, body) in pending {
+        let _ = runtime.send_blob(kind, &body);
+    }
+}
+
+fn sync_script_voice(app: &App, client: &ClientShell, now: u64) {
+    if let Some(scripts) = client.link.runtime().scripts() {
+        let sc = scripts.voice_scripted();
+        if let Ok(mut guard) = app.voice.scripted.lock() {
+            *guard = sc;
+        }
+    }
+    let state = app.voice.state(&client.link.runtime().config, now);
+    if let Ok(mut slot) = app.voice_state_now.lock() {
+        *slot = Some(state);
+    }
+}
+
 fn tick_guarded(info: TickInfo) {
     let app = app();
     let frame = call_int(info.frame);
@@ -795,8 +830,26 @@ fn tick_guarded(info: TickInfo) {
                     &remotes,
                 );
             }
+            app.my_id.store(
+                client
+                    .link
+                    .runtime()
+                    .player_id()
+                    .map(i32::from)
+                    .unwrap_or(-1),
+                Ordering::Relaxed,
+            );
+            app.input_taken.store(
+                client.chat.typing
+                    || client.console.is_open()
+                    || client.menu.active()
+                    || client.menu.closing_key != 0,
+                Ordering::Relaxed,
+            );
             let outcome = client.step(now, &mut env);
             quit |= outcome.quit;
+            flush_script_blobs(&mut client);
+            sync_script_voice(app, &client, now);
             if let Ok(mut profiler) = app.profiler.lock() {
                 for line in profiler.tick() {
                     client.console.output(&line);
@@ -893,6 +946,7 @@ fn tick_guarded(info: TickInfo) {
             }
             pass_edges = pass;
         }
+        flush_script_blobs(&mut client);
         let logs = client.take_logs();
         for line in logs {
             crate::logf!("{line}");
@@ -1209,6 +1263,17 @@ fn start_inner() {
     shell.console_enabled = vimp_client::config::option_value(ini.as_ref(), "console")
         .map(|value| value != "0")
         .unwrap_or(true);
+    let scripts_enabled = vimp_client::config::option_value(ini.as_ref(), "scripts")
+        .map(|value| value != "0")
+        .unwrap_or(true);
+    let script_dir = hook_dir.to_string_lossy().into_owned();
+    let script_env = Arc::new(crate::scriptenv::HookEnv::new(
+        options.server.clone(),
+        options.name.clone(),
+        script_dir.clone(),
+    ));
+    let script_host = vimp_client::scripts::ScriptHost::new(script_env, &script_dir, scripts_enabled);
+    shell.link.runtime_mut().attach_scripts(script_host);
     shell.lobby.on = offline;
     if offline {
         let key = shell.menu.value("menu_key");
