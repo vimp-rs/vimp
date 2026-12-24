@@ -45,6 +45,7 @@ pub mod gameview;
 pub mod gear;
 pub mod globalblips;
 pub mod grime;
+pub mod grimesync;
 pub mod handheld;
 pub mod host;
 pub mod indoors;
