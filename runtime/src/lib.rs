@@ -98,6 +98,8 @@ pub mod pads;
 pub mod mapper;
 pub mod map_heap;
 pub mod map_catalog;
+pub mod logtree;
+pub mod concore;
 pub mod tow;
 pub mod transport;
 pub mod typing;
