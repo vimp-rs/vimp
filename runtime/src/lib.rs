@@ -113,6 +113,7 @@ pub mod localplate;
 pub mod worldsync;
 pub mod slowmo;
 pub mod lookat;
+pub mod vehicle_refit;
 pub mod pads;
 pub mod mapper;
 pub mod map_heap;
