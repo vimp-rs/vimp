@@ -37,6 +37,7 @@ pub mod frame_capture;
 pub mod frame_format;
 pub mod freeroam_handoff;
 pub mod fuel;
+pub mod fuelsync;
 pub mod gait;
 pub mod gamehud;
 pub mod gameview;
