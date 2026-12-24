@@ -135,6 +135,7 @@ pub mod phone;
 pub mod pads;
 pub mod mapper;
 pub mod map_heap;
+pub mod mapreveal;
 pub mod map_catalog;
 pub mod logtree;
 pub mod concore;
