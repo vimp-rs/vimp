@@ -146,6 +146,7 @@ pub mod pads;
 pub mod mapper;
 pub mod map_heap;
 pub mod map_text;
+pub mod map_tooltip;
 pub mod mapreveal;
 pub mod map_catalog;
 pub mod logtree;
