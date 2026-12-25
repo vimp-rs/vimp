@@ -21,6 +21,7 @@ pub mod dentpacket;
 pub mod dentsample;
 pub mod outfit;
 pub mod outfit_metaped;
+pub mod outfitdiag;
 pub mod outfitsync;
 pub mod vehstate;
 pub mod vehsync;
