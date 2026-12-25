@@ -25,6 +25,7 @@ pub mod vehstate;
 pub mod vehsync;
 pub mod weaponsync;
 pub mod blip_scale;
+pub mod blips;
 pub mod blip_text;
 pub mod blip_legend;
 pub mod speechlog;
