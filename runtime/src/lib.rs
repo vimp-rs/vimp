@@ -308,3 +308,4 @@ pub mod vehicle_seat;
 pub mod vehicle_grants;
 pub mod vehicle_blob;
 pub mod vehicle_owner_flow;
+pub mod remote_item;
