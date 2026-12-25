@@ -327,3 +327,4 @@ pub mod spawn_try;
 pub mod blackbox;
 pub mod drive_events;
 pub mod world_proj;
+pub mod debug_panel;
