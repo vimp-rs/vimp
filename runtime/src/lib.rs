@@ -94,6 +94,7 @@ pub mod nui_surface_generation;
 pub mod pausecalc;
 pub mod paxleave;
 pub mod passenger;
+pub mod paxtest;
 pub mod pending;
 pub mod pendingguard;
 pub mod pedactivity;
