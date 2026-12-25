@@ -55,6 +55,7 @@ pub mod fuel;
 pub mod fuelsync;
 pub mod gait;
 pub mod gamehud;
+pub mod gamescripts;
 pub mod gameview;
 pub mod gear;
 pub mod gearsync;
