@@ -294,3 +294,4 @@ pub mod nui;
 pub mod cs;
 pub mod js;
 pub mod ui_preview;
+pub mod boot;
