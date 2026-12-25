@@ -300,3 +300,4 @@ pub mod client_net;
 pub mod server_sync;
 pub mod server_apply;
 pub mod vehicle_owner;
+pub mod remote_state;
