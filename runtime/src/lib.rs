@@ -50,6 +50,7 @@ pub mod filecache;
 pub mod follow;
 pub mod frame_capture;
 pub mod frame_format;
+pub mod freeroam;
 pub mod freeroam_handoff;
 pub mod frontend;
 pub mod fuel;
