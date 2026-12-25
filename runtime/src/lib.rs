@@ -289,3 +289,4 @@ pub mod native_prompts;
 pub mod map_hooks;
 pub mod map_categories;
 pub mod vimp_stream;
+pub mod shot_jpeg;
