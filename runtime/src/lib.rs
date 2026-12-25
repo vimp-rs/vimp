@@ -19,6 +19,7 @@ pub mod anim;
 pub mod animsync;
 pub mod dentpacket;
 pub mod dentsample;
+pub mod dentrestore;
 pub mod discord_presence;
 pub mod outfit;
 pub mod outfit_metaped;
