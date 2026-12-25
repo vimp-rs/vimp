@@ -284,3 +284,4 @@ pub mod pausekeep;
 pub mod native_blip_names;
 pub mod native_prompts;
 pub mod map_hooks;
+pub mod map_categories;

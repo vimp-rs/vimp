@@ -173,7 +173,7 @@ impl Catalog {
         }
     }
 
-    pub fn edit<L: Fn(&str) -> u32>(&mut self, r: &Request, label: L) -> Option<&'static str> {
+    pub fn edit<L: FnMut(&str) -> u32>(&mut self, r: &Request, mut label: L) -> Option<&'static str> {
         let Some(owner) = r.owner else {
             return Some("invalid_owner");
         };
