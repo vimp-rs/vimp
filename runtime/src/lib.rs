@@ -98,6 +98,7 @@ pub mod polishsync;
 pub mod plate;
 pub mod playback;
 pub mod player_spawn;
+pub mod playerbones;
 pub mod profiler;
 pub mod propshare;
 pub mod movedsync;
