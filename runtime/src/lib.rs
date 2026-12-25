@@ -147,6 +147,7 @@ pub mod worldsync;
 pub mod slowmo;
 pub mod lookat;
 pub mod vehicle_refit;
+pub mod vehicle_shop;
 pub mod population;
 pub mod clearworld;
 pub mod phone;
