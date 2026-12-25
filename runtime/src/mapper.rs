@@ -617,7 +617,7 @@ pub struct Counters {
 pub trait Game {
     fn create(&mut self, item: &Item, h: &mut Handle) -> i32;
     fn remove(&mut self, h: &mut Handle);
-    fn exists(&self, h: &Handle) -> bool;
+    fn exists(&mut self, h: &Handle) -> bool;
     fn hide(&mut self, x: &Hide);
     fn restore(&mut self, x: &Hide);
 }
@@ -1024,7 +1024,7 @@ mod tests {
             self.alive.remove(&h.a);
             *h = Handle::default();
         }
-        fn exists(&self, h: &Handle) -> bool {
+        fn exists(&mut self, h: &Handle) -> bool {
             self.alive.contains(&h.a)
         }
         fn hide(&mut self, x: &Hide) {

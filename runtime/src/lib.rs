@@ -330,3 +330,4 @@ pub mod world_proj;
 pub mod debug_panel;
 pub mod log_send;
 pub mod script_jobs;
+pub mod props;
