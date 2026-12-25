@@ -281,3 +281,4 @@ pub use transport::{ClientLink, LinkStats, LinkStep, UdpTransport, MAX_DATAGRAM,
 pub use world::{RemotePlayer, RemotePose, RemoteWorld};
 pub mod pedbody;
 pub mod pausekeep;
+pub mod native_blip_names;
