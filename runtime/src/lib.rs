@@ -332,3 +332,4 @@ pub mod log_send;
 pub mod script_jobs;
 pub mod props;
 pub mod player_model;
+pub mod ents;
