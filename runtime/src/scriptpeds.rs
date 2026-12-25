@@ -28,7 +28,7 @@ impl<R> Default for Registry<R> {
 }
 
 impl<R: Clone + PartialEq> Registry<R> {
-    pub fn prune(&mut self, exists: impl Fn(&R) -> bool) {
+    pub fn prune(&mut self, mut exists: impl FnMut(&R) -> bool) {
         for s in self.slots.iter_mut() {
             if s.ticket != 0 && s.made {
                 if let Some(r) = &s.reference {
