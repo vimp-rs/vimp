@@ -302,3 +302,4 @@ pub mod server_apply;
 pub mod vehicle_owner;
 pub mod remote_state;
 pub mod remote_node;
+pub mod blob_frame;
