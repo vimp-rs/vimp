@@ -131,6 +131,7 @@ pub mod sessionseal;
 pub mod settings;
 pub mod shot;
 pub mod signtext;
+pub mod stream_index;
 pub mod stun;
 pub mod syncrates;
 pub mod turns;
