@@ -304,3 +304,4 @@ pub mod remote_state;
 pub mod remote_node;
 pub mod blob_frame;
 pub mod remote_event;
+pub mod vehicle_seat;
