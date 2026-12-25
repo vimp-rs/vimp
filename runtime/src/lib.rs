@@ -317,3 +317,4 @@ pub mod record_mirror;
 pub mod remote_cleanup;
 pub mod own_state;
 pub mod own_duck;
+pub mod natives_probe;
