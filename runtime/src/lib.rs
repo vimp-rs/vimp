@@ -334,3 +334,4 @@ pub mod props;
 pub mod player_model;
 pub mod ents;
 pub mod diag_log;
+pub mod chat_cmds;
