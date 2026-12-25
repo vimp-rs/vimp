@@ -312,3 +312,4 @@ pub mod remote_item;
 pub mod remote_entity;
 pub mod remote_snapshot;
 pub mod remote_timing;
+pub mod voice_flow;
