@@ -76,6 +76,7 @@ pub mod mouseblock;
 pub mod moved;
 pub mod objsync;
 pub mod natives;
+pub mod native_interactions;
 pub mod netlost;
 pub mod npcowner;
 pub mod npcsync;
