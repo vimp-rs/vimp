@@ -383,3 +383,4 @@ pub mod spawn_worker;
 pub mod pass_tick;
 pub mod script_env;
 pub mod script_env_outfit;
+pub mod script_env_npc;
