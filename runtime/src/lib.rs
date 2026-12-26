@@ -387,3 +387,4 @@ pub mod script_env_npc;
 pub mod script_env_weapon;
 pub mod script_env_lists;
 pub mod script_env_core;
+pub mod welcome_reset;
