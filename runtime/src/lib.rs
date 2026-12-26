@@ -346,3 +346,4 @@ pub mod script_world;
 pub mod net_disconnect;
 pub mod personal_step;
 pub mod server_rejoin;
+pub mod hello_resend;
