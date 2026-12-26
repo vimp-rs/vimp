@@ -409,3 +409,4 @@ pub mod tick_ui;
 pub mod tick_checks;
 pub mod tick_diag;
 pub mod tick_entities;
+pub mod tick_sync_chain;
