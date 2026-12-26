@@ -4,6 +4,17 @@ pub const BLOCK_LAPSE_MS: u64 = 500;
 pub const PAD_TRIGGER_THRESHOLD: u8 = 30;
 pub const PAD_NAV: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x1000 | 0x2000;
 pub const PAD_SLOTS: usize = 4;
+pub const PRESS_MS: u64 = 150;
+pub const ESC_HIDE_MS: u64 = 150;
+pub const VK_ESCAPE: i32 = 0x1B;
+
+pub fn press_down(vk: i32, now: u64, press_vk: i32, press_until: u64) -> bool {
+    vk > 0 && vk == press_vk && now < press_until
+}
+
+pub fn escape_hidden(vk: i32, now: u64, until: u64) -> bool {
+    vk == VK_ESCAPE && now < until
+}
 
 pub const VK_GAMEPAD_A: u32 = 0xC3;
 pub const VK_GAMEPAD_B: u32 = 0xC4;
@@ -223,7 +234,7 @@ mod windows {
     use crate::api::VhPad;
     use crate::detour::RawDetour;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::SystemInformation::GetTickCount64;
@@ -261,6 +272,9 @@ mod windows {
     static PAD_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     static HOOKS: OnceLock<Mutex<Vec<RawDetour>>> = OnceLock::new();
     static XINPUT: AtomicUsize = AtomicUsize::new(0);
+    static PRESS_VK: AtomicI32 = AtomicI32::new(0);
+    static PRESS_UNTIL: AtomicU64 = AtomicU64::new(0);
+    static ESC_HIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -275,8 +289,20 @@ mod windows {
     }
 
     unsafe extern "system" fn hk_key(vk: i32) -> i16 {
+        let now = GetTickCount64();
+        if press_down(
+            vk,
+            now,
+            PRESS_VK.load(Ordering::Relaxed),
+            PRESS_UNTIL.load(Ordering::Relaxed),
+        ) {
+            return 0x8000u16 as i16;
+        }
+        if escape_hidden(vk, now, ESC_HIDE_UNTIL.load(Ordering::Relaxed)) {
+            return 0;
+        }
         let app = crate::session::app();
-        if app.block.blocked(crate::api::VH_BLOCK_KEYBOARD, GetTickCount64()) {
+        if app.block.blocked(crate::api::VH_BLOCK_KEYBOARD, now) {
             return 0;
         }
         let original = KEY_ORIGINAL.load(Ordering::Acquire) as *const c_void;
@@ -285,6 +311,24 @@ mod windows {
         }
         let f: KeyFn = std::mem::transmute(original);
         f(vk)
+    }
+
+    pub fn press(vk: i32, ms: u64) -> bool {
+        if KEY_ORIGINAL.load(Ordering::Acquire).is_null() {
+            return false;
+        }
+        PRESS_VK.store(vk, Ordering::Relaxed);
+        PRESS_UNTIL.store(unsafe { GetTickCount64() }.wrapping_add(ms), Ordering::Relaxed);
+        true
+    }
+
+    pub fn block_pause() {
+        let until = unsafe { GetTickCount64() }.wrapping_add(crate::input::ESC_HIDE_MS);
+        ESC_HIDE_UNTIL.store(until, Ordering::Relaxed);
+    }
+
+    pub fn escape_hide_until() -> u64 {
+        ESC_HIDE_UNTIL.load(Ordering::Relaxed)
     }
 
     unsafe extern "system" fn hk_pad(slot: u32, state: *mut XInputState) -> u32 {
@@ -492,13 +536,24 @@ mod windows {
 
 #[cfg(windows)]
 pub use windows::{
-    ctrl_down, end_frame, game_focused, key_text, poll_edges, poll_pads, raw_key_state, shift_down,
-    start, KeyEdge,
+    block_pause, ctrl_down, end_frame, escape_hide_until, game_focused, key_text, poll_edges, poll_pads,
+    press, raw_key_state, shift_down, start, KeyEdge,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_press_and_escape_hide_match_windows() {
+        assert!(press_down(0x26, 100, 0x26, 250));
+        assert!(!press_down(0x26, 250, 0x26, 250));
+        assert!(!press_down(0x27, 100, 0x26, 250));
+        assert!(!press_down(0, 100, 0, 250));
+        assert!(escape_hidden(0x1B, 149, 300));
+        assert!(!escape_hidden(0x1B, 300, 300));
+        assert!(!escape_hidden(0x26, 100, 300));
+    }
 
     #[test]
     fn block_state_lapses_after_ticks_stop() {

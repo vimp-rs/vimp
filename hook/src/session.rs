@@ -18,7 +18,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use vimp_client::menu::Menu;
 use vimp_client::voice::{self, FrameContext, Mode, Scripted};
@@ -102,6 +104,12 @@ pub struct App {
     pub my_id: AtomicI32,
     pub input_taken: AtomicBool,
     pub script_out: Mutex<Vec<(u8, Vec<u8>)>>,
+    pub net_pending: AtomicUsize,
+    pub server_endpoint: Mutex<String>,
+    pub clock_have: AtomicBool,
+    pub clock_offset: AtomicI64,
+    pub devtools_off: AtomicBool,
+    pub ui_unit: AtomicU32,
     pub voice_state_now: Mutex<Option<voice::State>>,
     pub metrics: TextMetrics,
     pub log_cursor: AtomicU64,
@@ -380,6 +388,12 @@ pub fn app() -> &'static App {
             my_id: AtomicI32::new(-1),
             input_taken: AtomicBool::new(false),
             script_out: Mutex::new(Vec::new()),
+            net_pending: AtomicUsize::new(0),
+            server_endpoint: Mutex::new(String::new()),
+            clock_have: AtomicBool::new(false),
+            clock_offset: AtomicI64::new(0),
+            devtools_off: AtomicBool::new(false),
+            ui_unit: AtomicU32::new(1.0f32.to_bits()),
             voice_state_now: Mutex::new(None),
             metrics,
             log_cursor: AtomicU64::new(0),
@@ -607,6 +621,31 @@ fn flush_script_blobs(client: &mut ClientShell) {
     }
 }
 
+fn sync_script_cache(app: &App, client: &ClientShell) {
+    let runtime = client.link.runtime();
+    app.net_pending
+        .store(runtime.net().reliable_pending(), Ordering::Relaxed);
+    let id = runtime.player_id().map(i32::from).unwrap_or(-1);
+    app.my_id.store(id, Ordering::Relaxed);
+    let endpoint = if id >= 0 {
+        client.link.peer().map(|peer| peer.to_string()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if let Ok(mut slot) = app.server_endpoint.lock() {
+        *slot = endpoint;
+    }
+    app.clock_have.store(runtime.clock_have(), Ordering::Relaxed);
+    let offset = if runtime.shown_have() {
+        runtime.shown_offset().round() as i64
+    } else {
+        runtime.clock_offset()
+    };
+    app.clock_offset.store(offset, Ordering::Relaxed);
+    let off = vimp_client::serverui::says(runtime.convar("vimp_nui_devtools")) == 0;
+    app.devtools_off.store(off, Ordering::Relaxed);
+}
+
 fn sync_script_voice(app: &App, client: &ClientShell, now: u64) {
     if let Some(scripts) = client.link.runtime().scripts() {
         let sc = scripts.voice_scripted();
@@ -830,15 +869,7 @@ fn tick_guarded(info: TickInfo) {
                     &remotes,
                 );
             }
-            app.my_id.store(
-                client
-                    .link
-                    .runtime()
-                    .player_id()
-                    .map(i32::from)
-                    .unwrap_or(-1),
-                Ordering::Relaxed,
-            );
+            sync_script_cache(app, &client);
             app.input_taken.store(
                 client.chat.typing
                     || client.console.is_open()
@@ -849,6 +880,7 @@ fn tick_guarded(info: TickInfo) {
             let outcome = client.step(now, &mut env);
             quit |= outcome.quit;
             flush_script_blobs(&mut client);
+            sync_script_cache(app, &client);
             sync_script_voice(app, &client, now);
             if let Ok(mut profiler) = app.profiler.lock() {
                 for line in profiler.tick() {
@@ -1270,6 +1302,8 @@ fn start_inner() {
         .is_some_and(|value| value == "1");
     let cs_list = vimp_client::config::option_value(ini.as_ref(), "cs")
         .unwrap_or_else(|| "0".to_string());
+    let nui_host = vimp_client::config::option_value(ini.as_ref(), "nui_host")
+        .unwrap_or_default();
     let script_dir = hook_dir.to_string_lossy().into_owned();
     let script_env = Arc::new(crate::scriptenv::HookEnv::new(
         options.server.clone(),
@@ -1277,6 +1311,8 @@ fn start_inner() {
         script_dir.clone(),
         js_enabled,
         cs_list,
+        scripts_enabled,
+        nui_host,
     ));
     let script_host = vimp_client::scripts::ScriptHost::new(script_env, &script_dir, scripts_enabled);
     shell.link.runtime_mut().attach_scripts(script_host);

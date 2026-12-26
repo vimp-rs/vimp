@@ -122,6 +122,7 @@ pub struct ClientRuntime {
     resmon: ResmonState,
     resources: Resources,
     scripts: Option<ScriptHost>,
+    shown: crate::jitter::ClockSlew,
     last_move_at: Option<u64>,
     last_state: ConnectionState,
     last_player: Option<u16>,
@@ -183,6 +184,7 @@ impl ClientRuntime {
             resmon: ResmonState::default(),
             resources: Resources::new(),
             scripts: None,
+            shown: crate::jitter::ClockSlew::default(),
             last_move_at: None,
             last_state,
             last_player: None,
@@ -294,6 +296,22 @@ impl ClientRuntime {
         } else {
             None
         }
+    }
+
+    pub fn clock_have(&self) -> bool {
+        self.net.clock_have()
+    }
+
+    pub fn clock_offset(&self) -> i64 {
+        self.net.clock_offset()
+    }
+
+    pub fn shown_have(&self) -> bool {
+        self.shown.have
+    }
+
+    pub fn shown_offset(&self) -> f64 {
+        self.shown.offset
     }
 
     pub fn moves_sent(&self) -> u64 {
@@ -751,6 +769,9 @@ impl ClientRuntime {
         let mut out = self.net.tick(now);
         self.sync_state();
         self.step_netlost(now, &mut out);
+        if self.clock_have() {
+            self.shown.step(self.clock_offset(), now);
+        }
         if let Some(scripts) = &self.scripts {
             scripts.tick();
         }
@@ -833,5 +854,26 @@ mod script_host_tests {
         let cleared = rt.join_progress(40);
         assert_eq!(cleared.resource_count, 0);
         assert_eq!(cleared.started_count, 0);
+    }
+
+    #[test]
+    fn shown_clock_steps_only_after_clock_sync_and_exposes_pending() {
+        let mut rt = ClientRuntime::new(RuntimeConfig::new("Tester"));
+        let session = rt.session();
+        assert!(!rt.clock_have());
+        rt.tick(0, None);
+        rt.tick(1, None);
+        assert!(!rt.shown_have());
+        let welcome = vimp_proto::Msg::welcome_with_session(4, 20, 5000, session);
+        assert!(rt.on_datagram(&welcome, 5));
+        assert!(rt.clock_have());
+        assert_eq!(rt.clock_offset(), 4995);
+        assert!(!rt.shown_have());
+        rt.tick(6, None);
+        assert!(rt.shown_have());
+        assert_eq!(rt.shown_offset(), 4995.0);
+        let before = rt.net().reliable_pending();
+        assert!(rt.send_blob(blob::KIND_HELLO_SCRIPTS, &[]).is_ok());
+        assert_eq!(rt.net().reliable_pending(), before + 1);
     }
 }

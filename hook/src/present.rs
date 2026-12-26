@@ -553,6 +553,8 @@ pub fn render_overlay(app: &App, items: &[OverlayItem], textures: &[PathBuf], lo
             client.console.flash("NOT COPIED", now);
         }
     }
+    app.ui_unit
+        .store(client.ui.view.unit().to_bits(), Ordering::Relaxed);
     drop(client);
     let Ok(mut host) = app.present.lock() else {
         return;

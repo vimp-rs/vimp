@@ -171,6 +171,10 @@ impl V3Client {
         self.out.len()
     }
 
+    pub fn reliable_pending(&self) -> usize {
+        self.tx.pending()
+    }
+
     pub fn tick(&mut self, now: u64) -> Vec<Vec<u8>> {
         let mut out = std::mem::take(&mut self.out);
         if self.closed {
@@ -480,6 +484,30 @@ impl ClientCore {
         match &self.state {
             State::Legacy(legacy) => Some(legacy.as_ref()),
             _ => None,
+        }
+    }
+
+    pub fn reliable_pending(&self) -> usize {
+        match &self.state {
+            State::V3(v3) => v3.reliable_pending(),
+            State::Legacy(legacy) => legacy.reliable_pending(),
+            State::Probing | State::Refused { .. } => 0,
+        }
+    }
+
+    pub fn clock_have(&self) -> bool {
+        self.clock_offset_option().is_some()
+    }
+
+    pub fn clock_offset(&self) -> i64 {
+        self.clock_offset_option().unwrap_or(0)
+    }
+
+    fn clock_offset_option(&self) -> Option<i64> {
+        match &self.state {
+            State::V3(v3) => v3.clock.offset,
+            State::Legacy(legacy) => legacy.clock.offset,
+            State::Probing | State::Refused { .. } => None,
         }
     }
 
@@ -1177,5 +1205,46 @@ mod tests {
             client.take_v3_global_blips(),
             vec![GlobalBlips { seq: 12, part: 0, parts: 1, players: vec![(4, [1.5, 2.5, 3.5])] }]
         );
+    }
+
+    #[test]
+    fn reliable_pending_reports_queued_items_per_protocol() {
+        let mut probing = ClientCore::new(config(1));
+        assert_eq!(probing.reliable_pending(), 0);
+        probing.tick(0);
+        assert_eq!(probing.reliable_pending(), 0);
+
+        let mut v3 = with_v3(2, KNOWN_FEATURES, 0);
+        assert_eq!(v3.reliable_pending(), 0);
+        v3.v3_mut().unwrap().send_blob(vimp_proto::blob::KIND_HELLO_SCRIPTS, &[]);
+        assert_eq!(v3.reliable_pending(), 1);
+        v3.v3_mut().unwrap().send_blob(vimp_proto::blob::KIND_EVENT, &[5u8; 4096]);
+        assert!(v3.reliable_pending() > 1);
+
+        let mut legacy = ClientCore::new(config(3));
+        legacy.tick(0);
+        let welcome = Msg::welcome_with_session(4, 20, 5000, 3);
+        assert!(legacy.on_datagram(&welcome, 5));
+        assert_eq!(legacy.reliable_pending(), 0);
+        legacy.legacy_mut().unwrap().send_blob(vimp_proto::blob::KIND_HELLO_SCRIPTS, &[]);
+        assert_eq!(legacy.reliable_pending(), 1);
+    }
+
+    #[test]
+    fn clock_accessors_follow_v3_and_legacy_offsets() {
+        let mut probing = ClientCore::new(config(4));
+        assert!(!probing.clock_have());
+        assert_eq!(probing.clock_offset(), 0);
+
+        let mut v3 = with_v3(5, KNOWN_FEATURES, 0);
+        assert!(v3.clock_have());
+        assert_eq!(v3.clock_offset(), 5_000);
+
+        let mut legacy = ClientCore::new(config(6));
+        legacy.tick(0);
+        let welcome = Msg::welcome_with_session(4, 20, 5000, 6);
+        assert!(legacy.on_datagram(&welcome, 5));
+        assert!(legacy.clock_have());
+        assert_eq!(legacy.clock_offset(), 5_000 - 5);
     }
 }

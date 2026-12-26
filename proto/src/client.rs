@@ -592,6 +592,10 @@ impl Client {
     pub fn unacked(&self) -> usize {
         self.tx.unacked()
     }
+
+    pub fn reliable_pending(&self) -> usize {
+        self.tx.pending()
+    }
 }
 
 #[cfg(test)]
@@ -655,5 +659,19 @@ mod baseline_tests {
         let mut client = Client::new("voice");
         assert!(!client.queue_voice_state(1, vec![]));
         assert!(!client.queue_voice(1, 0, 10.0, vec![], vec![], vec![1]));
+    }
+
+    #[test]
+    fn reliable_pending_counts_queued_bulk_and_unacked_items() {
+        let mut client = Client::new("pending");
+        assert_eq!(client.reliable_pending(), 0);
+        client.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+        assert_eq!(client.unacked(), 1);
+        assert_eq!(client.reliable_pending(), 1);
+        client.claim(3, 1);
+        assert_eq!(client.reliable_pending(), 2);
+        let big = vec![7u8; 4096];
+        client.send_blob(blob::KIND_EVENT, &big);
+        assert!(client.reliable_pending() > client.unacked());
     }
 }
