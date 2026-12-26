@@ -344,3 +344,4 @@ pub mod observe;
 pub mod gamehud_driver;
 pub mod script_world;
 pub mod net_disconnect;
+pub mod personal_step;
