@@ -117,7 +117,7 @@ pub trait Host {
         a: &str,
         b: &str,
         payload: &[u8],
-        out: &mut String,
+        out: &mut Vec<u8>,
     ) -> bool;
     fn env_print(&mut self, res: &str, line: &str);
     fn env_error(&mut self, res: &str, e: &str);
@@ -421,7 +421,7 @@ impl Js {
             }
             return HostCallOutcome::None;
         }
-        let mut out = "no Lua state".to_string();
+        let mut out: Vec<u8> = b"no Lua state".to_vec();
         let ok = if host.has_lua() {
             host.env_lua(res, op, a, b, payload, &mut out)
         } else {
@@ -431,9 +431,9 @@ impl Js {
             return HostCallOutcome::None;
         }
         if !ok {
-            return HostCallOutcome::Throw(out);
+            return HostCallOutcome::Throw(String::from_utf8_lossy(&out).into_owned());
         }
-        HostCallOutcome::ReturnBytes(out.into_bytes())
+        HostCallOutcome::ReturnBytes(out)
     }
 
     pub fn lazy_native<H: Host + ?Sized>(
@@ -679,10 +679,10 @@ impl Js {
         id: &str,
         src: &str,
         payload: &[u8],
-        out: &mut String,
+        out: &mut Vec<u8>,
     ) -> bool {
         if !self.ready {
-            *out = ERR_NOT_RUNNING.to_string();
+            *out = ERR_NOT_RUNNING.as_bytes().to_vec();
             return false;
         }
         self.enter(host);
@@ -694,7 +694,7 @@ impl Js {
             CallResult::Value(v) => (true, host.bytes_of(v)),
             CallResult::Empty => (false, err_text(&call.error).into_bytes()),
         };
-        *out = String::from_utf8_lossy(&text).into_owned();
+        *out = text;
         self.exit_enter(host);
         ok
     }
@@ -746,8 +746,8 @@ pub mod unavailable {
 
     pub fn stop() {}
 
-    pub fn r#ref(out: &mut String) -> bool {
-        *out = NO_JS.to_string();
+    pub fn r#ref(out: &mut Vec<u8>) -> bool {
+        *out = NO_JS.as_bytes().to_vec();
         false
     }
 
@@ -917,7 +917,7 @@ mod tests {
             a: &str,
             b: &str,
             payload: &[u8],
-            out: &mut String,
+            out: &mut Vec<u8>,
         ) -> bool {
             self.calls.push(format!(
                 "env_lua:{}:{}:{}:{}:{}",
@@ -927,7 +927,7 @@ mod tests {
                 b,
                 String::from_utf8_lossy(payload)
             ));
-            *out = self.lua_out.clone();
+            *out = self.lua_out.clone().into_bytes();
             if self.terminate_on_lua {
                 self.terminating = true;
             }
@@ -1766,25 +1766,25 @@ mod tests {
         assert_eq!(js.run(&mut m, "shop", "b.js", "x"), "run fail");
 
         let mut fresh = Js::new();
-        let mut out = "old".to_string();
+        let mut out = b"old".to_vec();
         assert!(!fresh.r#ref(&mut m, "shop", "id", "src", b"p", &mut out));
-        assert_eq!(out, ERR_NOT_RUNNING);
+        assert_eq!(out, ERR_NOT_RUNNING.as_bytes());
         let (mut js, mut m) = start_cs("shop");
         m.calls.clear();
         m.ref_call = ok_call(0x999);
         m.bytes_results.insert(0x999, b"out bytes".to_vec());
-        let mut out = String::new();
+        let mut out = Vec::new();
         assert!(js.r#ref(&mut m, "shop", "id1", "file.js", b"pay", &mut out));
-        assert_eq!(out, "out bytes");
+        assert_eq!(out, b"out bytes");
         assert!(m.calls.contains(&"call_api_ref:771:512:768:shop:id1:file.js:pay".to_string()));
         assert!(m.calls.contains(&"bytes_of:2457".to_string()));
         m.ref_call = empty_call(report(None, Some("ref failed")));
         out.clear();
         assert!(!js.r#ref(&mut m, "shop", "id", "src", b"", &mut out));
-        assert_eq!(out, "ref failed");
+        assert_eq!(out, b"ref failed");
         m.ref_call = empty_call(test_report(true, None, None));
         assert!(!js.r#ref(&mut m, "shop", "id", "src", b"", &mut out));
-        assert_eq!(out, "stopped: it ran for more than 10 seconds");
+        assert_eq!(out, b"stopped: it ran for more than 10 seconds");
 
         m.calls.clear();
         js.tick(&mut m, "nope");
@@ -1819,9 +1819,9 @@ mod tests {
         assert_eq!(unavailable::start(), NO_JS);
         assert_eq!(unavailable::run(), NO_JS);
         unavailable::stop();
-        let mut out = String::new();
+        let mut out = Vec::new();
         assert!(!unavailable::r#ref(&mut out));
-        assert_eq!(out, NO_JS);
+        assert_eq!(out, NO_JS.as_bytes());
         unavailable::tick();
         assert_eq!(NO_JS, "JavaScript is not in this vimp.asi");
     }

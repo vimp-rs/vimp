@@ -656,11 +656,32 @@ pub(crate) fn h_rt_ref(lua: &Lua, cell: &Arc<SharedCell>, args: &[Value]) -> mlu
     }
     let src = if matches!(arg(args, 4), Value::Nil) { String::new() } else { value_text(&arg(args, 4)) };
     let payload = opt_lstring(args, 5, b"")?;
-    let env = { cell.lock().env.clone() };
-    match env.runtime_ref(&kind, &res, &id, &src, &payload) {
-        Ok(out) => r1(lua_string(lua, out.as_slice())?),
-        Err(e) => Err(lua_err(e)),
+    let mut taken = { cell.lock().runtimes.take() };
+    let mut out: Vec<u8> = Vec::new();
+    let ok = match taken.as_mut() {
+        Some(rt) => {
+            if kind == "js" {
+                rt.ref_js(&res, &id, &src, &payload, &mut out)
+            } else {
+                rt.ref_cs(&res, &id, &src, &payload, &mut out)
+            }
+        }
+        None => {
+            out = if kind == "js" {
+                crate::js::ERR_NOT_RUNNING.as_bytes().to_vec()
+            } else {
+                crate::cs::ERR_NOT_RUNNING.as_bytes().to_vec()
+            };
+            false
+        }
+    };
+    if let Some(rt) = taken {
+        cell.lock().runtimes = Some(rt);
     }
+    if !ok {
+        return Err(lua_err(String::from_utf8_lossy(&out).into_owned()));
+    }
+    r1(lua_string(lua, &out)?)
 }
 
 pub(crate) fn h_fn_where(lua: &Lua, args: &[Value]) -> mlua::Result<MultiValue> {

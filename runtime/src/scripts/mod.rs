@@ -20,6 +20,7 @@ mod gamefns;
 mod hostfns;
 pub mod loadscreen;
 mod native_call;
+pub mod runtimes;
 mod sandbox;
 mod state;
 
@@ -677,6 +678,186 @@ fn charge_vm(cell: &Arc<SharedCell>, name: &str, elapsed_ns: u64) {
     }
 }
 
+fn runtime_js_ready(cell: &Arc<SharedCell>) -> bool {
+    cell.lock().runtimes.as_ref().is_some_and(|r| r.js_ready())
+}
+
+fn runtime_cs_ready(cell: &Arc<SharedCell>) -> bool {
+    cell.lock().runtimes.as_ref().is_some_and(|r| r.cs_ready())
+}
+
+fn start_rt_js(cell: &Arc<SharedCell>, name: &str) -> String {
+    let mut rt = { cell.lock().runtimes.take() };
+    let e = match rt.as_mut() {
+        Some(rt) => rt.start_js(name),
+        None => crate::js::ERR_NOT_RUNNING.to_string(),
+    };
+    if let Some(rt) = rt {
+        cell.lock().runtimes = Some(rt);
+    }
+    e
+}
+
+fn start_rt_cs(cell: &Arc<SharedCell>, name: &str) -> String {
+    let mut rt = { cell.lock().runtimes.take() };
+    let e = match rt.as_mut() {
+        Some(rt) => rt.start_cs(name),
+        None => crate::cs::ERR_NOT_RUNNING.to_string(),
+    };
+    if let Some(rt) = rt {
+        cell.lock().runtimes = Some(rt);
+    }
+    e
+}
+
+fn run_rt_js(cell: &Arc<SharedCell>, name: &str, path: &str, src: &str) -> String {
+    let mut rt = { cell.lock().runtimes.take() };
+    let e = match rt.as_mut() {
+        Some(rt) => rt.run_js(name, path, src),
+        None => crate::js::ERR_NOT_RUNNING.to_string(),
+    };
+    if let Some(rt) = rt {
+        cell.lock().runtimes = Some(rt);
+    }
+    e
+}
+
+fn load_rt_cs(cell: &Arc<SharedCell>, name: &str, path: &str, bytes: &[u8]) -> String {
+    let mut rt = { cell.lock().runtimes.take() };
+    let e = match rt.as_mut() {
+        Some(rt) => rt.load_cs(name, path, bytes),
+        None => crate::cs::ERR_NOT_RUNNING.to_string(),
+    };
+    if let Some(rt) = rt {
+        cell.lock().runtimes = Some(rt);
+    }
+    e
+}
+
+fn stop_rt_js(cell: &Arc<SharedCell>, name: &str) {
+    let mut rt = { cell.lock().runtimes.take() };
+    if let Some(rt) = rt.as_mut() {
+        rt.stop_js(name);
+    }
+    if let Some(rt) = rt {
+        cell.lock().runtimes = Some(rt);
+    }
+}
+
+fn stop_rt_cs(cell: &Arc<SharedCell>, name: &str) {
+    let mut rt = { cell.lock().runtimes.take() };
+    if let Some(rt) = rt.as_mut() {
+        rt.stop_cs(name);
+    }
+    if let Some(rt) = rt {
+        cell.lock().runtimes = Some(rt);
+    }
+}
+
+fn tick_rt_js(cell: &Arc<SharedCell>, name: &str) {
+    let mut rt = { cell.lock().runtimes.take() };
+    if let Some(rt) = rt.as_mut() {
+        rt.tick_js(name);
+    }
+    if let Some(rt) = rt {
+        cell.lock().runtimes = Some(rt);
+    }
+}
+
+fn tick_rt_cs(cell: &Arc<SharedCell>, name: &str) {
+    let mut rt = { cell.lock().runtimes.take() };
+    if let Some(rt) = rt.as_mut() {
+        rt.tick_cs(name);
+    }
+    if let Some(rt) = rt {
+        cell.lock().runtimes = Some(rt);
+    }
+}
+
+fn runtime_lua_cell(
+    cell: &Arc<SharedCell>,
+    res: &str,
+    op: &str,
+    a: &str,
+    b: &str,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    let found = {
+        let sh = cell.lock();
+        match sh.find_vm(res) {
+            Some(i) if sh.vms[i].js || sh.vms[i].cs => Some(sh.vms[i].lua.clone()),
+            _ => None,
+        }
+    };
+    let Some(lua) = found else {
+        *out = format!("no JavaScript or C# resource {}", res).into_bytes();
+        return false;
+    };
+    let globals = lua.globals();
+    let target: Value = match globals.get("__vimp_rt_in") {
+        Ok(v) => v,
+        Err(_) => Value::Nil,
+    };
+    let Value::Function(func) = target else {
+        *out = b"?".to_vec();
+        return false;
+    };
+    let (Ok(opv), Ok(av), Ok(bv), Ok(pv)) = (
+        lua.create_string(op.as_bytes()),
+        lua.create_string(a.as_bytes()),
+        lua.create_string(b.as_bytes()),
+        lua.create_string(payload),
+    ) else {
+        *out = b"?".to_vec();
+        return false;
+    };
+    let args = MultiValue::from_vec(vec![
+        Value::String(opv),
+        Value::String(av),
+        Value::String(bv),
+        Value::String(pv),
+    ]);
+    match func.call::<Value>(args) {
+        Ok(Value::String(s)) => {
+            *out = s.as_bytes().to_vec();
+            true
+        }
+        Ok(Value::Integer(i)) => {
+            *out = i.to_string().into_bytes();
+            true
+        }
+        Ok(Value::Number(n)) => {
+            *out = state::format_lua_number(n).into_bytes();
+            true
+        }
+        Ok(_) => {
+            out.clear();
+            true
+        }
+        Err(e) => {
+            *out = err_text_plain(&e).into_bytes();
+            false
+        }
+    }
+}
+
+fn cs_file_cell(cell: &Arc<SharedCell>, res: &str, name: &str) -> Option<Vec<u8>> {
+    let sh = cell.lock();
+    let files = sh.files.get(res)?;
+    if let Some(bytes) = files.get(name) {
+        return Some(bytes.clone());
+    }
+    let base = name.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(name);
+    for (key, bytes) in files {
+        let kbase = key.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(key);
+        if kbase.eq_ignore_ascii_case(base) {
+            return Some(bytes.clone());
+        }
+    }
+    None
+}
+
 fn start_resource(cell: &Arc<SharedCell>, name: &str, scripts_list: &[String]) -> bool {
     if !script_guard::valid_resource_name(name) {
         return false;
@@ -809,8 +990,8 @@ fn start_resource(cell: &Arc<SharedCell>, name: &str, scripts_list: &[String]) -
     let has_js = scripts_list.iter().any(|p| natives::is_js_file(p));
     let has_cs = scripts_list.iter().any(|p| natives::is_cs_file(p));
     let env = { cell.lock().env.clone() };
-    let js_ready = env.javascript();
-    let cs_ready = env.csharp();
+    let js_ready = runtime_js_ready(cell);
+    let cs_ready = runtime_cs_ready(cell);
     let cs_here = has_cs && cs_ready && env.cs_allowed();
     if has_js && !js_ready {
         log_cell(
@@ -875,6 +1056,36 @@ fn start_resource(cell: &Arc<SharedCell>, name: &str, scripts_list: &[String]) -
         }
         sh.vms.push(vm);
     }
+    let mut js_now = vm_js;
+    let mut cs_now = vm_cs;
+    if js_now {
+        let e = start_rt_js(cell, name);
+        if !e.is_empty() {
+            js_now = false;
+            let line = format!("its JavaScript did not start: {}", e);
+            {
+                let mut sh = cell.lock();
+                if let Some(idx) = sh.find_vm(name) {
+                    sh.vms[idx].js = false;
+                }
+            }
+            hostfns::report_error(cell, name, &line, "js");
+        }
+    }
+    if cs_now {
+        let e = start_rt_cs(cell, name);
+        if !e.is_empty() {
+            cs_now = false;
+            let line = format!("its C# did not start: {}", e);
+            {
+                let mut sh = cell.lock();
+                if let Some(idx) = sh.find_vm(name) {
+                    sh.vms[idx].cs = false;
+                }
+            }
+            hostfns::report_error(cell, name, &line, "cs");
+        }
+    }
     for path in scripts_list {
         let bytes = {
             let sh = cell.lock();
@@ -892,14 +1103,57 @@ fn start_resource(cell: &Arc<SharedCell>, name: &str, scripts_list: &[String]) -
             continue;
         };
         if natives::is_js_file(path) {
-            if !vm_js {
+            if !js_now {
                 continue;
+            }
+            let depth = {
+                let mut sh = cell.lock();
+                if sh.profiler.on() {
+                    Some(sh.profiler.enter(name, &format!("load [{}]", path)))
+                } else {
+                    None
+                }
+            };
+            let started = Instant::now();
+            let src = String::from_utf8_lossy(&bytes);
+            let e = run_rt_js(cell, name, path, &src);
+            let elapsed = started.elapsed().as_nanos() as u64;
+            {
+                let mut sh = cell.lock();
+                if let Some(d) = depth {
+                    sh.profiler.leave(d);
+                }
+            }
+            charge_vm(cell, name, elapsed);
+            if !e.is_empty() {
+                hostfns::report_error(cell, name, &e, "js");
             }
             continue;
         }
         if natives::is_cs_file(path) {
-            if !vm_cs {
+            if !cs_now {
                 continue;
+            }
+            let depth = {
+                let mut sh = cell.lock();
+                if sh.profiler.on() {
+                    Some(sh.profiler.enter(name, &format!("load [{}]", path)))
+                } else {
+                    None
+                }
+            };
+            let started = Instant::now();
+            let e = load_rt_cs(cell, name, path, &bytes);
+            let elapsed = started.elapsed().as_nanos() as u64;
+            {
+                let mut sh = cell.lock();
+                if let Some(d) = depth {
+                    sh.profiler.leave(d);
+                }
+            }
+            charge_vm(cell, name, elapsed);
+            if !e.is_empty() {
+                hostfns::report_error(cell, name, &format!("{}: {}", path, e), "cs");
             }
             continue;
         }
@@ -957,7 +1211,7 @@ pub(crate) fn stop_resource(cell: &Arc<SharedCell>, name: &str) {
     let arg = pack_one_string(name.as_bytes());
     hostfns::dispatch(cell, "onClientResourceStop", &arg, 0, false, Some(name));
     hostfns::dispatch(cell, "onResourceStop", &arg, 0, false, Some(name));
-    let (vm, env) = {
+    let (vm_js, vm_cs, env) = {
         let mut sh = cell.lock();
         let Some(idx) = sh.find_vm(name) else {
             return;
@@ -994,6 +1248,20 @@ pub(crate) fn stop_resource(cell: &Arc<SharedCell>, name: &str) {
             let line = format!("scripts: {}: removed {} world marker(s)", name, count);
             sh.log_line(&line);
         }
+        let flags = (sh.vms[idx].js, sh.vms[idx].cs);
+        (flags.0, flags.1, env)
+    };
+    if vm_js {
+        stop_rt_js(cell, name);
+    }
+    if vm_cs {
+        stop_rt_cs(cell, name);
+    }
+    let (vm, env) = {
+        let mut sh = cell.lock();
+        let Some(idx) = sh.find_vm(name) else {
+            return;
+        };
         let shot_ids: Vec<u32> = sh
             .shots
             .iter()
@@ -1394,6 +1662,68 @@ pub(crate) fn tick(cell: &Arc<SharedCell>) {
             hostfns::call_in(cell, idx, "tick", "", "__vimp_tick", Vec::new());
         }
     }
+    let rt_names: Vec<String> = {
+        let sh = cell.lock();
+        sh.vms
+            .iter()
+            .filter(|v| v.js || v.cs)
+            .map(|v| v.name.clone())
+            .collect()
+    };
+    for name in rt_names {
+        let js_here = {
+            let sh = cell.lock();
+            sh.find_vm(&name).is_some_and(|i| sh.vms[i].js)
+        };
+        if js_here {
+            let depth = {
+                let mut sh = cell.lock();
+                if sh.profiler.on() {
+                    Some(sh.profiler.enter(&name, "tick, JavaScript"))
+                } else {
+                    None
+                }
+            };
+            let started = Instant::now();
+            tick_rt_js(cell, &name);
+            let elapsed = started.elapsed().as_nanos() as u64;
+            {
+                let mut sh = cell.lock();
+                if let Some(d) = depth {
+                    sh.profiler.leave(d);
+                }
+            }
+            if cell.lock().find_vm(&name).is_some() {
+                charge_vm(cell, &name, elapsed);
+            }
+        }
+        let cs_here = {
+            let sh = cell.lock();
+            sh.find_vm(&name).is_some_and(|i| sh.vms[i].cs)
+        };
+        if cs_here {
+            let depth = {
+                let mut sh = cell.lock();
+                if sh.profiler.on() {
+                    Some(sh.profiler.enter(&name, "tick, C#"))
+                } else {
+                    None
+                }
+            };
+            let started = Instant::now();
+            tick_rt_cs(cell, &name);
+            let elapsed = started.elapsed().as_nanos() as u64;
+            {
+                let mut sh = cell.lock();
+                if let Some(d) = depth {
+                    sh.profiler.leave(d);
+                }
+            }
+            if cell.lock().find_vm(&name).is_some() {
+                charge_vm(cell, &name, elapsed);
+            }
+        }
+    }
     env.nui_flush();
     let block = env.nui_keyboard_taken()
         || {
@@ -1496,8 +1826,94 @@ impl ScriptHost {
         host
     }
 
+    fn init_runtimes(&self, env: &Arc<dyn ScriptEnv>) {
+        let want_js = env.javascript();
+        let want_cs = env.csharp();
+        if !want_js && !want_cs {
+            return;
+        }
+        let weak_lua = Arc::downgrade(&self.cell);
+        let lua: runtimes::LuaBridge = Arc::new(move |res, op, a, b, payload, out| {
+            match weak_lua.upgrade() {
+                Some(cell) => runtime_lua_cell(&cell, res, op, a, b, payload, out),
+                None => {
+                    *out = format!("no JavaScript or C# resource {}", res).into_bytes();
+                    false
+                }
+            }
+        });
+        let weak_file = Arc::downgrade(&self.cell);
+        let file: runtimes::FileBridge = Arc::new(move |res, name| {
+            let cell = weak_file.upgrade()?;
+            cs_file_cell(&cell, res, name)
+        });
+        let weak_print = Arc::downgrade(&self.cell);
+        let print: runtimes::PrintBridge = Arc::new(move |res, line| {
+            if let Some(cell) = weak_print.upgrade() {
+                hostfns::log_line(&cell, &format!("[{}] {}", res, line));
+            }
+        });
+        let weak_error = Arc::downgrade(&self.cell);
+        let error: runtimes::ErrorBridge = Arc::new(move |runtime, res, e| {
+            if let Some(cell) = weak_error.upgrade() {
+                hostfns::show_error(
+                    &cell,
+                    res,
+                    runtime,
+                    e,
+                    &format!("[{}] error: {}", res, e),
+                );
+            }
+        });
+        let weak_log = Arc::downgrade(&self.cell);
+        let log: runtimes::LogBridge = Arc::new(move |line| {
+            if let Some(cell) = weak_log.upgrade() {
+                hostfns::log_line(&cell, line);
+            }
+        });
+        let bridges = runtimes::Bridges {
+            lua,
+            file,
+            print,
+            error,
+            log,
+        };
+        let Some(host) = env.runtime_host(bridges) else {
+            if want_js {
+                env.log(&format!(
+                    "scripts: no JavaScript: {}",
+                    crate::js::NO_JS_WHY
+                ));
+            }
+            if want_cs {
+                env.log(&format!("scripts: no C#: {}", crate::cs::NO_CSHARP_WHY));
+            }
+            return;
+        };
+        let mut rt = runtimes::Runtimes::new(host);
+        if want_js {
+            let dir = env.js_dir();
+            match rt.init_js(&dir) {
+                Ok(v) => env.log(&format!("scripts: JavaScript ready (V8 {})", v)),
+                Err(why) => env.log(&format!("scripts: no JavaScript: {}", why)),
+            }
+        }
+        if want_cs {
+            let dir = env.cs_dir();
+            match rt.init_cs(&dir) {
+                Ok(v) => env.log(&format!("scripts: C# ready (.NET {})", v)),
+                Err(why) => env.log(&format!("scripts: no C#: {}", why)),
+            }
+        }
+        self.cell.lock().runtimes = Some(rt);
+    }
+
     fn init(&self) {
         let env = { self.cell.lock().env.clone() };
+        let enabled = { self.cell.lock().enabled };
+        if enabled {
+            self.init_runtimes(&env);
+        }
         if let Some(dir) = env.env_var("VIMP_CACHE_DIR") {
             if !dir.is_empty() {
                 let mut sh = self.cell.lock();
@@ -1557,19 +1973,13 @@ impl ScriptHost {
     }
 
     pub fn javascript(&self) -> bool {
-        let (enabled, env) = {
-            let sh = self.cell.lock();
-            (sh.enabled, sh.env.clone())
-        };
-        enabled && env.javascript()
+        let enabled = { self.cell.lock().enabled };
+        enabled && runtime_js_ready(&self.cell)
     }
 
     pub fn csharp(&self) -> bool {
-        let (enabled, env) = {
-            let sh = self.cell.lock();
-            (sh.enabled, sh.env.clone())
-        };
-        enabled && env.csharp()
+        let enabled = { self.cell.lock().enabled };
+        enabled && runtime_cs_ready(&self.cell)
     }
 
     pub fn cs_allowed(&self) -> bool {
@@ -1741,86 +2151,20 @@ impl ScriptHost {
         a: &str,
         b: &str,
         payload: &[u8],
-        out: &mut String,
+        out: &mut Vec<u8>,
     ) -> bool {
-        let found = {
-            let sh = self.cell.lock();
-            match sh.find_vm(res) {
-                Some(i) if sh.vms[i].js || sh.vms[i].cs => Some(sh.vms[i].lua.clone()),
-                _ => None,
-            }
-        };
-        let Some(lua) = found else {
-            *out = format!("no JavaScript or C# resource {}", res);
-            return false;
-        };
-        let globals = lua.globals();
-        let target: Value = match globals.get("__vimp_rt_in") {
-            Ok(v) => v,
-            Err(_) => Value::Nil,
-        };
-        let Value::Function(func) = target else {
-            *out = "?".to_string();
-            return false;
-        };
-        let (Ok(opv), Ok(av), Ok(bv), Ok(pv)) = (
-            lua.create_string(op.as_bytes()),
-            lua.create_string(a.as_bytes()),
-            lua.create_string(b.as_bytes()),
-            lua.create_string(payload),
-        ) else {
-            *out = "?".to_string();
-            return false;
-        };
-        let args = MultiValue::from_vec(vec![
-            Value::String(opv),
-            Value::String(av),
-            Value::String(bv),
-            Value::String(pv),
-        ]);
-        match func.call::<Value>(args) {
-            Ok(Value::String(s)) => {
-                *out = s.to_string_lossy();
-                true
-            }
-            Ok(Value::Integer(i)) => {
-                *out = i.to_string();
-                true
-            }
-            Ok(Value::Number(n)) => {
-                *out = state::format_lua_number(n);
-                true
-            }
-            Ok(_) => {
-                out.clear();
-                true
-            }
-            Err(e) => {
-                *out = err_text_plain(&e);
-                false
-            }
-        }
+        runtime_lua_cell(&self.cell, res, op, a, b, payload, out)
     }
 
     pub fn cs_file(&self, res: &str, name: &str) -> Option<Vec<u8>> {
-        let sh = self.cell.lock();
-        let files = sh.files.get(res)?;
-        if let Some(bytes) = files.get(name) {
-            return Some(bytes.clone());
-        }
-        let base = name.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(name);
-        for (key, bytes) in files {
-            let kbase = key.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(key);
-            if kbase.eq_ignore_ascii_case(base) {
-                return Some(bytes.clone());
-            }
-        }
-        None
+        cs_file_cell(&self.cell, res, name)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::runtimes::mock::{MockRt, MockState};
+    use super::runtimes::{Bridges, RuntimeHost};
     use super::*;
     use std::sync::Mutex;
     use vimp_proto::blob;
@@ -1829,14 +2173,34 @@ mod tests {
         now: Mutex<u64>,
         out: Mutex<Vec<(u8, Vec<u8>)>>,
         logs: Mutex<Vec<String>>,
+        js_on: bool,
+        cs_on: bool,
+        cs_allowed: bool,
+        js_dir: String,
+        cs_dir: String,
+        rt_state: Mutex<Option<Arc<Mutex<MockState>>>>,
     }
 
     impl TestEnv {
         fn new() -> Arc<TestEnv> {
+            TestEnv::build(false, false, false)
+        }
+
+        fn with_runtimes() -> Arc<TestEnv> {
+            TestEnv::build(true, true, true)
+        }
+
+        fn build(js_on: bool, cs_on: bool, cs_allowed: bool) -> Arc<TestEnv> {
             Arc::new(TestEnv {
                 now: Mutex::new(1_000),
                 out: Mutex::new(Vec::new()),
                 logs: Mutex::new(Vec::new()),
+                js_on,
+                cs_on,
+                cs_allowed,
+                js_dir: "C:\\vimp\\v8\\".to_string(),
+                cs_dir: "C:\\vimp\\cs\\".to_string(),
+                rt_state: Mutex::new(None),
             })
         }
 
@@ -1851,6 +2215,10 @@ mod tests {
 
         fn logs(&self) -> Vec<String> {
             self.logs.lock().unwrap().clone()
+        }
+
+        fn rt_state(&self) -> Arc<Mutex<MockState>> {
+            self.rt_state.lock().unwrap().clone().expect("runtime host was not made")
         }
     }
 
@@ -1877,6 +2245,32 @@ mod tests {
 
         fn my_name(&self) -> String {
             "Tester".to_string()
+        }
+
+        fn javascript(&self) -> bool {
+            self.js_on
+        }
+
+        fn js_dir(&self) -> String {
+            self.js_dir.clone()
+        }
+
+        fn csharp(&self) -> bool {
+            self.cs_on
+        }
+
+        fn cs_allowed(&self) -> bool {
+            self.cs_allowed
+        }
+
+        fn cs_dir(&self) -> String {
+            self.cs_dir.clone()
+        }
+
+        fn runtime_host(&self, bridges: Bridges) -> Option<Box<dyn RuntimeHost>> {
+            let (host, state) = MockRt::new(bridges);
+            *self.rt_state.lock().unwrap() = Some(state);
+            Some(Box::new(host))
         }
     }
 
@@ -1926,5 +2320,207 @@ end)
         assert!(!host.enabled());
         host.reset();
         assert!(host.command_names().is_empty());
+    }
+
+    #[test]
+    fn javascript_and_csharp_resources_start_tick_ref_and_stop() {
+        let env = TestEnv::with_runtimes();
+        let host = ScriptHost::new(env.clone(), "C:\\vimp-test", true);
+        let logs = env.logs();
+        assert!(
+            logs.iter().any(|l| l == "scripts: JavaScript ready (V8 13.0.0)"),
+            "{:?}",
+            logs
+        );
+        assert!(
+            logs.iter().any(|l| l == "scripts: C# ready (.NET 10.0.0)"),
+            "{:?}",
+            logs
+        );
+        assert!(host.javascript());
+        assert!(host.csharp());
+        let st = env.rt_state();
+        {
+            let mut s = st.lock().unwrap();
+            s.js_ref_out = b"js-ref-answer".to_vec();
+            s.cs_ref_out = b"cs-ref-answer".to_vec();
+            s.cs_host_call_on_load = true;
+            s.js_print_on_start = Some("booted from js".to_string());
+        }
+        let lua_src = "function greet() end\nRegisterCommand('ping', function() end, false)\nfunction grab() return __vimp_callref('js7', '') end\n";
+        host.on_blob(KIND_FILE, &blob::file("demo", "main.js", b"console.log(1)"));
+        host.on_blob(KIND_FILE, &blob::file("demo", "app.net.dll", b"asm-bytes"));
+        host.on_blob(KIND_FILE, &blob::file("demo", "client.lua", lua_src.as_bytes()));
+        host.on_blob(
+            KIND_START,
+            &blob::start(
+                "demo",
+                &[
+                    "main.js".to_string(),
+                    "app.net.dll".to_string(),
+                    "client.lua".to_string(),
+                ],
+            ),
+        );
+        assert!(host.command_names().contains(&"ping".to_string()));
+        assert!(
+            logs.iter().any(|l| l == "scripts: JavaScript ready (V8 13.0.0)"),
+            "{:?}",
+            env.logs()
+        );
+        assert!(
+            env.logs().iter().any(|l| l == "[demo] booted from js"),
+            "{:?}",
+            env.logs()
+        );
+        let calls = st.lock().unwrap().calls.clone();
+        assert!(
+            calls.iter().any(|c| c.starts_with("js_start:") && c.contains(":demo:")),
+            "{:?}",
+            calls
+        );
+        assert!(
+            calls.iter().any(|c| c.contains("js_run:") && c.ends_with(":demo/main.js")),
+            "{:?}",
+            calls
+        );
+        assert!(
+            calls.iter().any(|c| c == "cs:start:demo:"),
+            "{:?}",
+            calls
+        );
+        assert!(
+            calls.iter().any(|c| c == "cs:load:demo:app.net.dll"),
+            "{:?}",
+            calls
+        );
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(
+                s.file_calls,
+                vec![("demo".to_string(), "app.net.dll".to_string())]
+            );
+            assert!(
+                s.calls.iter().any(|c| c == "cs_continue:true:asm-bytes"),
+                "{:?}",
+                s.calls
+            );
+        }
+        let mut out: Vec<u8> = Vec::new();
+        assert!(host.runtime_lua("demo", "has", "greet", "", &[], &mut out));
+        assert_eq!(out, vec![0xc3]);
+        out.clear();
+        assert!(host.runtime_lua("demo", "has", "absent", "", &[], &mut out));
+        assert_eq!(out, vec![0xc2]);
+        out.clear();
+        assert!(host.runtime_lua("demo", "call", "grab", "", &[], &mut out));
+        assert_eq!(
+            out,
+            vec![
+                0x91, 0xad, b'j', b's', b'-', b'r', b'e', b'f', b'-', b'a', b'n', b's',
+                b'w', b'e', b'r'
+            ]
+        );
+        {
+            let s = st.lock().unwrap();
+            assert!(
+                s.calls
+                    .iter()
+                    .any(|c| c.starts_with("js_ref:") && c.contains(":demo:7:")),
+                "{:?}",
+                s.calls
+            );
+        }
+        host.tick();
+        let calls = st.lock().unwrap().calls.clone();
+        assert!(
+            calls.iter().any(|c| c.starts_with("js_tick:") && c.ends_with(":demo")),
+            "{:?}",
+            calls
+        );
+        assert!(
+            calls.iter().any(|c| c == "cs:tick:demo:"),
+            "{:?}",
+            calls
+        );
+        host.on_blob(KIND_STOP, &blob::stop("demo"));
+        let calls = st.lock().unwrap().calls.clone();
+        assert!(
+            calls.iter().any(|c| c.starts_with("js_stop:") && c.ends_with(":demo")),
+            "{:?}",
+            calls
+        );
+        assert!(
+            calls.iter().any(|c| c == "cs:stop:demo:"),
+            "{:?}",
+            calls
+        );
+        assert!(!host.command_names().contains(&"ping".to_string()));
+    }
+
+    #[test]
+    fn runtimes_off_logs_js_and_cs_files_left_out() {
+        let env = TestEnv::new();
+        let host = ScriptHost::new(env.clone(), "C:\\vimp-test", true);
+        host.on_blob(KIND_FILE, &blob::file("demo", "main.js", b"console.log(1)"));
+        host.on_blob(KIND_FILE, &blob::file("demo", "app.net.dll", b"asm"));
+        host.on_blob(KIND_FILE, &blob::file("demo", "client.lua", b"print(1)"));
+        host.on_blob(
+            KIND_START,
+            &blob::start(
+                "demo",
+                &[
+                    "main.js".to_string(),
+                    "app.net.dll".to_string(),
+                    "client.lua".to_string(),
+                ],
+            ),
+        );
+        let logs = env.logs();
+        assert!(
+            logs.iter()
+                .any(|l| l == "scripts: demo: its JavaScript files are left out (JavaScript is off here)"),
+            "{:?}",
+            logs
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l == "scripts: demo: its C# assemblies are left out (C# is off here)"),
+            "{:?}",
+            logs
+        );
+        assert!(!host.javascript());
+        assert!(!host.csharp());
+    }
+
+    #[test]
+    fn csharp_files_are_left_out_when_server_is_not_in_cs() {
+        let env = TestEnv::build(true, true, false);
+        let host = ScriptHost::new(env.clone(), "C:\\vimp-test", true);
+        host.on_blob(KIND_FILE, &blob::file("demo", "app.net.dll", b"asm"));
+        host.on_blob(KIND_FILE, &blob::file("demo", "main.js", b"console.log(1)"));
+        host.on_blob(
+            KIND_START,
+            &blob::start("demo", &["app.net.dll".to_string(), "main.js".to_string()]),
+        );
+        let logs = env.logs();
+        assert!(
+            logs.iter().any(|l| l
+                == "scripts: demo: its C# assemblies are left out (this server is not in cs= of vimp.ini)"),
+            "{:?}",
+            logs
+        );
+        let st = env.rt_state();
+        let calls = st.lock().unwrap().calls.clone();
+        assert!(
+            calls.iter().any(|c| c.starts_with("js_start:") && c.contains(":demo:")),
+            "{:?}",
+            calls
+        );
+        assert!(
+            !calls.iter().any(|c| c == "cs:start:demo:"),
+            "{:?}",
+            calls
+        );
     }
 }

@@ -225,9 +225,9 @@ pub trait Host {
         a: &str,
         b: &str,
         payload: &[u8],
-        out: &mut String,
+        out: &mut Vec<u8>,
     ) -> bool;
-    fn env_file(&mut self, res: &str, name: &str, out: &mut String) -> bool;
+    fn env_file(&mut self, res: &str, name: &str, out: &mut Vec<u8>) -> bool;
     fn env_print(&mut self, res: &str, line: &str);
     fn env_error(&mut self, res: &str, e: &str);
     fn env_log(&mut self, line: &str);
@@ -558,18 +558,18 @@ impl Cs {
         } else if op.as_slice() == b"error" {
             host.env_error(&res_s, &a_s);
         } else if op.as_slice() == b"file" {
-            let mut s = String::new();
+            let mut s: Vec<u8> = Vec::new();
             if host.env_file(&res_s, &a_s, &mut s) {
-                out = s.into_bytes();
+                out = s;
             } else {
                 out.clear();
             }
         } else {
             let op_s = String::from_utf8_lossy(&op);
             let b_s = String::from_utf8_lossy(&b);
-            let mut s = String::new();
+            let mut s: Vec<u8> = Vec::new();
             let got = host.env_lua(&res_s, &op_s, &a_s, &b_s, &payload, &mut s);
-            out = s.into_bytes();
+            out = s;
             ok = got;
         }
         self.give(if ok { K_REPLY } else { K_FAIL }, vec![out], K_NET);
@@ -640,7 +640,7 @@ impl Cs {
         id: &str,
         src: &str,
         payload: &[u8],
-        out: &mut String,
+        out: &mut Vec<u8>,
     ) -> bool {
         let fields = vec![
             b"ref".to_vec(),
@@ -650,7 +650,7 @@ impl Cs {
             payload.to_vec(),
         ];
         let (ok, got) = self.to_net(host, fields);
-        *out = String::from_utf8_lossy(&got).into_owned();
+        *out = got;
         ok
     }
 
@@ -691,8 +691,8 @@ pub mod unavailable {
 
     pub fn stop() {}
 
-    pub fn r#ref(out: &mut String) -> bool {
-        *out = NO_CSHARP.to_string();
+    pub fn r#ref(out: &mut Vec<u8>) -> bool {
+        *out = NO_CSHARP.as_bytes().to_vec();
         false
     }
 
@@ -972,7 +972,7 @@ mod tests {
             a: &str,
             b: &str,
             payload: &[u8],
-            out: &mut String,
+            out: &mut Vec<u8>,
         ) -> bool {
             self.calls.push(format!(
                 "env_lua:{}:{}:{}:{}:{}",
@@ -982,13 +982,13 @@ mod tests {
                 b,
                 String::from_utf8_lossy(payload)
             ));
-            *out = self.lua_out.clone();
+            *out = self.lua_out.clone().into_bytes();
             self.lua_ok
         }
 
-        fn env_file(&mut self, res: &str, name: &str, out: &mut String) -> bool {
+        fn env_file(&mut self, res: &str, name: &str, out: &mut Vec<u8>) -> bool {
             self.calls.push(format!("env_file:{}:{}", res, name));
-            *out = self.file_out.clone();
+            *out = self.file_out.clone().into_bytes();
             self.file_ok
         }
 
@@ -1643,9 +1643,9 @@ mod tests {
         let mut m = Mock::new();
         assert_eq!(cs.start(&mut m, "r"), ERR_NOT_RUNNING);
         assert_eq!(cs.load(&mut m, "r", "f", b"bytes"), ERR_NOT_RUNNING);
-        let mut out = "old".to_string();
+        let mut out = b"old".to_vec();
         assert!(!cs.r#ref(&mut m, "r", "id", "src", b"p", &mut out));
-        assert_eq!(out, ERR_NOT_RUNNING);
+        assert_eq!(out, ERR_NOT_RUNNING.as_bytes());
         cs.stop(&mut m, "myres");
         cs.tick(&mut m, "myres");
         assert_eq!(
@@ -1779,9 +1779,9 @@ mod tests {
         );
 
         m.dispatch_default = DispatchStep::Done(0, b"refout".to_vec());
-        let mut out = String::new();
+        let mut out = Vec::new();
         assert!(cs.r#ref(&mut m, "rr", "id1", "src1", b"payload\x00", &mut out));
-        assert_eq!(out, "refout");
+        assert_eq!(out, b"refout");
         assert_eq!(
             m.dispatch_calls.last().unwrap(),
             &vec![
@@ -1794,9 +1794,9 @@ mod tests {
         );
 
         m.dispatch_default = DispatchStep::Done(1, b"referr".to_vec());
-        out = "old".to_string();
+        out = b"old".to_vec();
         assert!(!cs.r#ref(&mut m, "rr", "id1", "src1", b"", &mut out));
-        assert_eq!(out, "referr");
+        assert_eq!(out, b"referr");
 
         m.errors_out.clear();
         m.dispatch_default = DispatchStep::Done(0, b"ignored".to_vec());
@@ -1897,9 +1897,9 @@ mod tests {
         m.lua_ok = false;
         m.lua_out = "lua-err".to_string();
         m.prints.clear();
-        let mut out = String::new();
+        let mut out = Vec::new();
         assert!(!cs.r#ref(&mut m, "rr", "id", "src", b"p", &mut out));
-        assert_eq!(out, "dispatch-fail");
+        assert_eq!(out, b"dispatch-fail");
         assert_eq!(m.prints, vec![("r".to_string(), "one".to_string())]);
         assert_eq!(
             m.continue_calls,
@@ -1934,9 +1934,9 @@ mod tests {
         assert_eq!(unavailable::start(), NO_CSHARP);
         assert_eq!(unavailable::load(), NO_CSHARP);
         unavailable::stop();
-        let mut out = String::new();
+        let mut out = Vec::new();
         assert!(!unavailable::r#ref(&mut out));
-        assert_eq!(out, NO_CSHARP);
+        assert_eq!(out, NO_CSHARP.as_bytes());
         unavailable::tick();
     }
 }

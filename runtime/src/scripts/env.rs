@@ -545,8 +545,11 @@ pub trait ScriptEnv: Send + Sync {
     fn voice_state(&self) -> Option<crate::voice::State> {
         None
     }
-    fn runtime_ref(&self, _kind: &str, _resource: &str, _id: &str, _src: &str, _payload: &[u8]) -> Result<Vec<u8>, String> {
-        Err("not available".to_string())
+    fn runtime_host(
+        &self,
+        _bridges: crate::scripts::runtimes::Bridges,
+    ) -> Option<Box<dyn crate::scripts::runtimes::RuntimeHost>> {
+        None
     }
 }
 

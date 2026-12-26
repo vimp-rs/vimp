@@ -495,6 +495,7 @@ impl Vm {
 
 pub(crate) struct Shared {
     pub env: Arc<dyn ScriptEnv>,
+    pub runtimes: Option<super::runtimes::Runtimes>,
     pub enabled: bool,
     pub data_dir: String,
     pub start_ms: u64,
@@ -564,6 +565,7 @@ impl Shared {
         let settings = Arc::new(Registry::new());
         Shared {
             env,
+            runtimes: None,
             enabled,
             data_dir: data_dir.to_string(),
             start_ms: start,
