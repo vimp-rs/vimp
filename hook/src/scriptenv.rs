@@ -13,11 +13,40 @@ pub struct HookEnv {
     server_address: String,
     name: String,
     data_dir: String,
+    js: bool,
+    cs: String,
 }
 
 impl HookEnv {
-    pub fn new(server_address: String, name: String, data_dir: String) -> Self {
-        HookEnv { server_address, name, data_dir }
+    pub fn new(server_address: String, name: String, data_dir: String, js: bool, cs: String) -> Self {
+        HookEnv {
+            server_address,
+            name,
+            data_dir,
+            js,
+            cs,
+        }
+    }
+
+    fn rt_dir(&self, name: &str) -> String {
+        let base = if self.data_dir.ends_with('\\') || self.data_dir.ends_with('/') {
+            self.data_dir.clone()
+        } else {
+            format!("{}\\", self.data_dir)
+        };
+        let host = std::env::var("VIMP_NUI_HOST").ok();
+        vimp_client::boot::runtime_dir_with(
+            &base,
+            host.as_deref(),
+            |dir| std::path::Path::new(dir).exists(),
+            name,
+        )
+    }
+
+    fn csharp_on(&self) -> bool {
+        self.cs != "0"
+            && !self.cs.is_empty()
+            && vimp_client::boot::csharp_for(&self.cs, &self.server_address)
     }
 }
 
@@ -166,5 +195,79 @@ impl ScriptEnv for HookEnv {
 
     fn voice_state(&self) -> Option<voice::State> {
         app().voice_state_now.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn javascript(&self) -> bool {
+        self.js
+    }
+
+    fn js_dir(&self) -> String {
+        self.rt_dir("v8")
+    }
+
+    fn csharp(&self) -> bool {
+        self.csharp_on()
+    }
+
+    fn cs_allowed(&self) -> bool {
+        self.csharp_on()
+    }
+
+    fn cs_dir(&self) -> String {
+        self.rt_dir("cs")
+    }
+
+    fn dotnet_dir(&self) -> String {
+        self.rt_dir("dotnet")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_flags_directories_and_allow_list_follow_config() {
+        let env = HookEnv::new(
+            "play.example.com:7788".to_string(),
+            "tester".to_string(),
+            "C:\\vimp".to_string(),
+            true,
+            "other:1, PLAY.EXAMPLE.COM:7788".to_string(),
+        );
+        assert!(env.javascript());
+        assert!(env.csharp());
+        assert!(env.cs_allowed());
+        assert_eq!(env.js_dir(), "C:\\vimp\\v8\\");
+        assert_eq!(env.cs_dir(), "C:\\vimp\\cs\\");
+        assert_eq!(env.dotnet_dir(), "C:\\vimp\\dotnet\\");
+        let off = HookEnv::new(
+            "play.example.com:7788".to_string(),
+            "tester".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "0".to_string(),
+        );
+        assert!(!off.javascript());
+        assert!(!off.csharp());
+        assert!(!off.cs_allowed());
+        assert_eq!(off.js_dir(), "C:\\vimp\\v8\\");
+        let other = HookEnv::new(
+            "a:1".to_string(),
+            "n".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "b:1".to_string(),
+        );
+        assert!(!other.csharp());
+        let any = HookEnv::new(
+            "a:1".to_string(),
+            "n".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "1".to_string(),
+        );
+        assert!(any.csharp());
+        assert!(any.cs_allowed());
     }
 }

@@ -310,18 +310,28 @@ impl Boot {
     }
 
     pub fn runtime_dir(&mut self, host: &mut impl Host, name: &str) -> String {
-        if let Some(h) = env_within(host, "VIMP_NUI_HOST", K_PATH_BUF) {
-            let cut = match h.rfind(|c| c == '\\' || c == '/') {
-                Some(pos) => pos + 1,
-                None => 0,
-            };
-            let dir = format!("{}{}\\", &h[..cut], name);
-            if host.file_exists(&dir) {
-                return dir;
-            }
-        }
-        format!("{}{}\\", self.dir, name)
+        let nui = env_within(host, "VIMP_NUI_HOST", K_PATH_BUF);
+        runtime_dir_with(&self.dir, nui.as_deref(), |dir| host.file_exists(dir), name)
     }
+}
+
+pub fn runtime_dir_with(
+    dir: &str,
+    nui_host: Option<&str>,
+    mut exists: impl FnMut(&str) -> bool,
+    name: &str,
+) -> String {
+    if let Some(h) = nui_host.filter(|v| !v.is_empty() && v.len() < K_PATH_BUF) {
+        let cut = match h.rfind(|c| c == '\\' || c == '/') {
+            Some(pos) => pos + 1,
+            None => 0,
+        };
+        let candidate = format!("{}{}\\", &h[..cut], name);
+        if exists(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{}{}\\", dir, name)
 }
 
 pub fn csharp_for(list: &str, server: &str) -> bool {
@@ -959,6 +969,23 @@ mod tests {
         assert_eq!(b.runtime_dir(&mut m, "v8"), "v8\\");
         m.env.insert("VIMP_NUI_HOST".to_string(), "x".repeat(260));
         assert_eq!(b.runtime_dir(&mut m, "v8"), "C:\\vimp\\v8\\");
+        assert_eq!(
+            runtime_dir_with("C:\\vimp\\", Some("C:\\host\\nui.exe"), |_| true, "v8"),
+            "C:\\host\\v8\\"
+        );
+        assert_eq!(
+            runtime_dir_with("C:\\vimp\\", Some("C:\\host\\nui.exe"), |_| false, "v8"),
+            "C:\\vimp\\v8\\"
+        );
+        assert_eq!(
+            runtime_dir_with("C:\\vimp\\", Some(""), |_| true, "cs"),
+            "C:\\vimp\\cs\\"
+        );
+        let long = "x".repeat(260);
+        assert_eq!(
+            runtime_dir_with("C:\\vimp\\", Some(&long), |_| true, "cs"),
+            "C:\\vimp\\cs\\"
+        );
 
         assert!(csharp_for("1", "anything"));
         assert!(!csharp_for("0", "anything"));

@@ -1266,11 +1266,17 @@ fn start_inner() {
     let scripts_enabled = vimp_client::config::option_value(ini.as_ref(), "scripts")
         .map(|value| value != "0")
         .unwrap_or(true);
+    let js_enabled = vimp_client::config::option_value(ini.as_ref(), "js")
+        .is_some_and(|value| value == "1");
+    let cs_list = vimp_client::config::option_value(ini.as_ref(), "cs")
+        .unwrap_or_else(|| "0".to_string());
     let script_dir = hook_dir.to_string_lossy().into_owned();
     let script_env = Arc::new(crate::scriptenv::HookEnv::new(
         options.server.clone(),
         options.name.clone(),
         script_dir.clone(),
+        js_enabled,
+        cs_list,
     ));
     let script_host = vimp_client::scripts::ScriptHost::new(script_env, &script_dir, scripts_enabled);
     shell.link.runtime_mut().attach_scripts(script_host);
