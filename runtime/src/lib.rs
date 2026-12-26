@@ -356,3 +356,4 @@ pub mod reliable_tick;
 pub mod stale_remotes;
 pub mod spawn_order;
 pub mod diag_report;
+pub mod f4_scoreboard;
