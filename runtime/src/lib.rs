@@ -371,3 +371,4 @@ pub mod foot_hold;
 pub mod foot_stop_ahead;
 pub mod foot_stand;
 pub mod foot_stand_turn;
+pub mod foot_blend;
