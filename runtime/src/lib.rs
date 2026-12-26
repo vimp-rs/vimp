@@ -304,6 +304,7 @@ pub mod remote_state;
 pub mod remote_node;
 pub mod blob_dispatch;
 pub mod datagram;
+pub mod console_blob;
 pub mod item_dispatch;
 pub mod blob_frame;
 pub mod remote_event;
