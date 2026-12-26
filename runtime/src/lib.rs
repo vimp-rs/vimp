@@ -336,3 +336,4 @@ pub mod ents;
 pub mod diag_log;
 pub mod chat_cmds;
 pub mod stage2;
+pub mod stage2_vehicle;
