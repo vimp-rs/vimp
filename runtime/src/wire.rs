@@ -379,6 +379,12 @@ impl<'a> Reader<'a> {
         })
     }
 
+    pub fn get_u64(&mut self) -> u64 {
+        self.take(8).map_or(0, |b| {
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        })
+    }
+
     pub fn get_i16(&mut self) -> i16 {
         self.take(2).map_or(0, |b| i16::from_le_bytes([b[0], b[1]]))
     }
