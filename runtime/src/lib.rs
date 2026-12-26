@@ -385,3 +385,4 @@ pub mod script_env;
 pub mod script_env_outfit;
 pub mod script_env_npc;
 pub mod script_env_weapon;
+pub mod script_env_lists;
