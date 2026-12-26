@@ -342,3 +342,4 @@ pub mod stage2_topcam;
 pub mod stage2_vehicle;
 pub mod observe;
 pub mod gamehud_driver;
+pub mod script_world;
