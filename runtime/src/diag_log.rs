@@ -4,7 +4,7 @@ use crate::own_state::flag_text;
 use crate::playback::tdiff;
 use crate::wire;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MoveDiag {
     pub n: i32,
     pub places: i32,
@@ -19,6 +19,30 @@ pub struct MoveDiag {
     pub rate_sum: f64,
     pub blend_n: i32,
     pub blend_sum: f64,
+    pub held_base: i32,
+    pub slow_base: i32,
+}
+
+impl Default for MoveDiag {
+    fn default() -> Self {
+        MoveDiag {
+            n: 0,
+            places: 0,
+            rate_n: 0,
+            caught: 0,
+            trimmed: 0,
+            orders: 0,
+            held: 0,
+            slow_orders: 0,
+            behind_sum: 0.0,
+            beside_sum: 0.0,
+            rate_sum: 0.0,
+            blend_n: 0,
+            blend_sum: 0.0,
+            held_base: -1,
+            slow_base: -1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -788,6 +812,8 @@ mod tests {
             rate_sum: 2.7,
             blend_n: 0,
             blend_sum: 9.0,
+            held_base: -1,
+            slow_base: -1,
         };
         rm.ps_given = 5;
         rm.ps_kept = 4;

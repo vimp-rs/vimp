@@ -377,3 +377,4 @@ pub mod foot_brake;
 pub mod foot_aim_face;
 pub mod foot_plan;
 pub mod foot_order;
+pub mod foot_follow;
