@@ -412,3 +412,4 @@ pub mod tick_entities;
 pub mod tick_sync_chain;
 pub mod tick_stage2;
 pub mod tick_world;
+pub mod tick_body;
