@@ -160,6 +160,16 @@ impl ChatController {
         }
     }
 
+    pub fn note_key(&mut self, now: u64, is_tab: bool) {
+        if !self.typing {
+            return;
+        }
+        self.last_edit = now;
+        if !is_tab {
+            self.tab_next = -1;
+        }
+    }
+
     fn copy(&mut self, now: u64, chat: &VecDeque<ChatLine>, clipboard: &mut dyn Clipboard) {
         if self.line.has_selection() {
             if clipboard.set(&self.line.selected()) {
