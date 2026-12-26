@@ -347,3 +347,4 @@ pub mod net_disconnect;
 pub mod personal_step;
 pub mod server_rejoin;
 pub mod hello_resend;
+pub mod stream_live;
