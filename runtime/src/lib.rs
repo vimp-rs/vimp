@@ -350,3 +350,4 @@ pub mod hello_resend;
 pub mod stream_live;
 pub mod input_frame;
 pub mod world_marker;
+pub mod dll_detach;
