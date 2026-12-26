@@ -18,6 +18,8 @@ pub mod pause;
 #[cfg(windows)]
 pub mod pads;
 pub mod plugin;
+#[cfg(windows)]
+pub mod presence;
 pub mod providers;
 #[cfg(windows)]
 pub mod present;

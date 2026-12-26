@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use vimp_client::frontend::{self, Frontend, Host};
+use vimp_client::frontend::{Frontend, Host};
 use vimp_client::mapreveal::SITES;
 
 use crate::natives::guard_call;

@@ -433,6 +433,13 @@ impl ScriptEnv for HookEnv {
         app().block.request(mask);
     }
 
+    fn presence_publish(&self, activity: Option<&[String; 11]>) -> bool {
+        let Ok(mut mailbox) = app().presence.lock() else {
+            return false;
+        };
+        crate::presence::publish(&mut mailbox, activity)
+    }
+
     fn voice_state(&self) -> Option<voice::State> {
         app().voice_state_now.lock().ok().and_then(|g| g.clone())
     }
