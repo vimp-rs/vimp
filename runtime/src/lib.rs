@@ -394,3 +394,4 @@ pub mod script_env_bone;
 pub mod script_env_model;
 pub mod script_env_slowmo;
 pub mod script_env_jobs;
+pub mod script_env_props;
