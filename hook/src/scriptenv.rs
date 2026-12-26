@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use vimp_client::pedactivity::{self, LocalPhone};
-use vimp_client::scripts::env::{Entity, ScriptEnv, Shared as SharedEntity};
+use vimp_client::scripts::env::{Entity, ScriptEnv, Shared as SharedEntity, WorldMarkerSpec};
 use vimp_client::script_env_core::LOGFILE_CUT;
 use vimp_client::voice;
 
@@ -440,6 +440,30 @@ impl ScriptEnv for HookEnv {
         crate::presence::publish(&mut mailbox, activity)
     }
 
+    fn marker_supported(&self) -> bool {
+        true
+    }
+
+    fn create_marker(&self, marker: &WorldMarkerSpec) -> i32 {
+        let Ok(mut markers) = app().markers.lock() else {
+            return -1;
+        };
+        let Ok(mut inv) = app().invoker.lock() else {
+            return -1;
+        };
+        crate::marker::create(&mut inv, &mut markers, marker)
+    }
+
+    fn remove_marker(&self, id: i32) -> bool {
+        let Ok(mut markers) = app().markers.lock() else {
+            return false;
+        };
+        let Ok(mut inv) = app().invoker.lock() else {
+            return false;
+        };
+        crate::marker::remove(&mut inv, &mut markers, id)
+    }
+
     fn voice_state(&self) -> Option<voice::State> {
         app().voice_state_now.lock().ok().and_then(|g| g.clone())
     }
@@ -738,5 +762,79 @@ mod tests {
             pedactivity::local_phone(&mut licensed, &mut requested, 9),
             Some("not this game build")
         );
+    }
+
+    static MARKER_ARGS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn h_marker_ped(ctx: *mut crate::natives::NativeContext) {
+        let ctx = &mut *ctx;
+        *ctx.ret.add(0) = 0x33;
+        *ctx.ret.add(1) = 0x44;
+    }
+
+    unsafe extern "system" fn h_marker_create(ctx: *mut crate::natives::NativeContext) {
+        let args = record_call(ctx);
+        MARKER_ARGS
+            .lock()
+            .unwrap()
+            .push((vimp_client::world_marker::K_CREATE, args[0]));
+        let ctx = &mut *ctx;
+        *ctx.ret.add(0) = 9;
+    }
+
+    unsafe extern "system" fn h_marker_remove(ctx: *mut crate::natives::NativeContext) {
+        let args = record_call(ctx);
+        MARKER_ARGS
+            .lock()
+            .unwrap()
+            .push((vimp_client::world_marker::K_REMOVE, args[0]));
+        let ctx = &mut *ctx;
+        *ctx.ret.add(0) = 1;
+    }
+
+    #[test]
+    fn marker_provider_calls_the_shared_invoker_and_tracks_made_and_removed() {
+        let env = HookEnv::new(
+            "a:1".to_string(),
+            "n".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "0".to_string(),
+            true,
+            String::new(),
+        );
+        MARKER_ARGS.lock().unwrap().clear();
+        *app().markers.lock().unwrap() =
+            vimp_client::script_env_marker::EnvMarkerState::default();
+        {
+            let mut inv = app().invoker.lock().unwrap();
+            inv.register(PLAYER_PED_ID, h_marker_ped);
+            inv.register(vimp_client::world_marker::K_CREATE, h_marker_create);
+            inv.register(vimp_client::world_marker::K_REMOVE, h_marker_remove);
+        }
+        assert!(env.marker_supported());
+        let spec = WorldMarkerSpec {
+            kind: 0x0C5B_4035,
+            colour: 0x1122_3344,
+            pos: [1.0, 2.0, 3.0],
+            rot: [0.1, 0.2, 0.3],
+            scale: [1.0, 2.0, 3.0],
+            opacity: 0.5,
+        };
+        assert_eq!(env.create_marker(&spec), 9);
+        assert!(env.remove_marker(21));
+        let calls = MARKER_ARGS.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, vimp_client::world_marker::K_CREATE);
+        assert_ne!(calls[0].1, 0);
+        assert_eq!(calls[0].1 % 16, 8);
+        assert_eq!(calls[1], (vimp_client::world_marker::K_REMOVE, 21));
+        let counters = app().markers.lock().unwrap().counters.clone();
+        assert_eq!(counters.made, 1);
+        assert_eq!(counters.removed, 1);
+        assert_eq!(counters.failed, 0);
+        *app().markers.lock().unwrap() =
+            vimp_client::script_env_marker::EnvMarkerState::default();
+        *app().invoker.lock().unwrap() = Invoker::new(None);
     }
 }

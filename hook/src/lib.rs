@@ -10,6 +10,8 @@ pub mod input;
 #[cfg(windows)]
 pub mod lobby_os;
 pub mod log;
+#[cfg(windows)]
+pub mod marker;
 pub mod natives;
 pub mod overlay;
 pub mod pattern;
