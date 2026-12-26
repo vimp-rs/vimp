@@ -396,3 +396,4 @@ pub mod script_env_slowmo;
 pub mod script_env_jobs;
 pub mod script_env_props;
 pub mod script_env_push;
+pub mod script_env_vehicle;
