@@ -405,3 +405,4 @@ pub mod tick_net;
 pub mod tick_pose;
 pub mod tick_lane;
 pub mod tick_remotes;
+pub mod tick_ui;
