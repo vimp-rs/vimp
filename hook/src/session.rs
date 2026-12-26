@@ -81,6 +81,7 @@ impl Default for TickGate {
 pub struct App {
     pub invoker: Mutex<Invoker>,
     pub pause: Mutex<crate::pause::Keeper>,
+    pub frontend: Mutex<vimp_client::frontend::Frontend>,
     pub profiler: Mutex<Profiler>,
     pub voice: VoiceHost,
     pub scripts: ScriptRegistry,
@@ -365,6 +366,7 @@ pub fn app() -> &'static App {
         App {
             invoker: Mutex::new(Invoker::new(None)),
             pause: Mutex::new(crate::pause::Keeper::default()),
+            frontend: Mutex::new(vimp_client::frontend::Frontend::new()),
             profiler: Mutex::new(Profiler::new()),
             voice: VoiceHost::new(),
             scripts: ScriptRegistry::new(),
@@ -984,6 +986,11 @@ fn tick_guarded(info: TickInfo) {
             crate::logf!("{line}");
         }
         present::feed_logs(&mut client.console, &app.log_cursor);
+    }
+    {
+        let base = app.game_base.load(Ordering::Acquire) as u64;
+        let build = app.game_build.load(Ordering::Acquire);
+        crate::frontend::step(&app.frontend, base, build);
     }
     if quit {
         unsafe { TerminateProcess(GetCurrentProcess(), 0) };

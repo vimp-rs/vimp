@@ -359,6 +359,12 @@ impl ScriptEnv for HookEnv {
         crate::input::block_pause();
     }
 
+    fn open_frontend(&self, settings: bool) {
+        if let Ok(mut front) = app().frontend.lock() {
+            front.open(settings);
+        }
+    }
+
     fn phone_pose(&self, state: i32) -> Option<String> {
         let Ok(mut requested) = self.phone_model_requested.lock() else {
             return Some("the phone's state cannot be read".to_string());
@@ -518,6 +524,33 @@ mod tests {
         );
         assert!(any.csharp());
         assert!(any.cs_allowed());
+    }
+
+    #[test]
+    fn open_frontend_sets_the_pending_app_on_the_shared_frontend() {
+        let env = HookEnv::new(
+            "a:1".to_string(),
+            "n".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "0".to_string(),
+            true,
+            String::new(),
+        );
+        env.open_frontend(true);
+        assert_eq!(
+            app().frontend.lock().unwrap().state().ask,
+            vimp_client::frontend::K_SETTINGS_APP
+        );
+        env.open_frontend(false);
+        assert_eq!(
+            app().frontend.lock().unwrap().state().ask,
+            vimp_client::frontend::K_PAUSE_APP
+        );
+        let mut front = app().frontend.lock().unwrap();
+        let mut open = vimp_client::frontend::Frontend::new();
+        open.open(true);
+        *front = open;
     }
 
     #[test]

@@ -4,6 +4,8 @@ pub mod client;
 pub mod detour;
 pub mod exports;
 pub mod fiber;
+#[cfg(windows)]
+pub mod frontend;
 pub mod input;
 #[cfg(windows)]
 pub mod lobby_os;
