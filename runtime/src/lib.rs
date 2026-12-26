@@ -348,3 +348,4 @@ pub mod personal_step;
 pub mod server_rejoin;
 pub mod hello_resend;
 pub mod stream_live;
+pub mod input_frame;
