@@ -3,7 +3,7 @@ use crate::animsync::K_MIRROR_ID;
 use crate::arm;
 use crate::follow;
 use crate::remote_state::MirrorStats;
-use crate::wire::{ENTITY_PED, ENTITY_PLAYER, Pose};
+use crate::wire::{ENTITY_PLAYER, Pose};
 
 pub const K_AIM_FACE_SPEED: f32 = 0.5;
 pub const K_AIM_FACE_CIRCLE: f32 = 6.2831853;
@@ -118,6 +118,7 @@ pub fn foot_aim_face<H: Host>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::ENTITY_PED;
 
     #[derive(Default)]
     struct Mock {

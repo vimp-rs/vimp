@@ -375,3 +375,4 @@ pub mod foot_blend;
 pub mod foot_place;
 pub mod foot_brake;
 pub mod foot_aim_face;
+pub mod foot_plan;
