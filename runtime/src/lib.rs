@@ -308,6 +308,7 @@ pub mod console_blob;
 pub mod item_dispatch;
 pub mod blob_frame;
 pub mod remote_event;
+pub mod seat_step;
 pub mod vehicle_seat;
 pub mod vehicle_grants;
 pub mod vehicle_blob;
