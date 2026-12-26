@@ -1,14 +1,19 @@
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 
+use vimp_client::pedactivity::{self, LocalPhone};
 use vimp_client::scripts::env::{Entity, ScriptEnv, Shared as SharedEntity};
+use vimp_client::script_env_core::LOGFILE_CUT;
 use vimp_client::voice;
 
-use crate::api::PLAYER_PED_ID;
-use crate::natives::NATIVE_RET_CELLS;
+use crate::api::{Entity as NativeEntity, PLAYER_PED_ID};
+use crate::natives::{Invoker, NATIVE_RET_CELLS};
 use crate::session::app;
 
 const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
 const VK_UP: i32 = 0x26;
+const HAS_MODEL_LOADED: u64 = 0x622A_2E49_ED7C_4747;
+const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
 
 pub struct HookEnv {
     server_address: String,
@@ -18,6 +23,7 @@ pub struct HookEnv {
     cs: String,
     scripts: bool,
     nui_host: String,
+    phone_model_requested: Mutex<u64>,
 }
 
 impl HookEnv {
@@ -38,6 +44,7 @@ impl HookEnv {
             cs,
             scripts,
             nui_host,
+            phone_model_requested: Mutex::new(0),
         }
     }
 
@@ -98,6 +105,113 @@ fn scale_text_width(
     Some(vimp_ui::plain_measure(metrics, text, (size * unit).round()) / unit)
 }
 
+struct HookPhone<'a> {
+    inv: &'a mut Invoker,
+    build: u32,
+    me: Option<NativeEntity>,
+}
+
+impl HookPhone<'_> {
+    fn call(&mut self, id: u64, args: &[u64]) -> Option<[u64; NATIVE_RET_CELLS]> {
+        if !self.inv.native_exists(id) {
+            return None;
+        }
+        let ret = self.inv.invoke(id, args);
+        if self.inv.last_fault() != 0 {
+            return None;
+        }
+        Some(ret)
+    }
+
+    fn entity_cells(&self) -> Option<[u64; 2]> {
+        self.me.filter(NativeEntity::valid).map(|e| [e.a, e.b])
+    }
+}
+
+impl LocalPhone for HookPhone<'_> {
+    fn game_version(&mut self) -> u32 {
+        self.build
+    }
+
+    fn tick_count(&mut self) -> u64 {
+        now_ms()
+    }
+
+    fn player_ped(&mut self) -> u64 {
+        let Some(ret) = self.call(PLAYER_PED_ID, &[]) else {
+            self.me = None;
+            return 0;
+        };
+        let entity = NativeEntity {
+            a: ret[0],
+            b: ret[1],
+        };
+        if entity.valid() {
+            self.me = Some(entity);
+            1
+        } else {
+            self.me = None;
+            0
+        }
+    }
+
+    fn ped_valid(&mut self, ped: u64) -> bool {
+        ped != 0 && self.me.is_some_and(|e| e.valid())
+    }
+
+    fn read_phone(&mut self, _ped: u64) -> Option<i32> {
+        let cells = self.entity_cells()?;
+        let ret = self.call(pedactivity::K_READ_PHONE, &cells)?;
+        Some(ret[0] as u32 as i32)
+    }
+
+    fn has_model(&mut self, model: u64) -> Option<bool> {
+        let ret = self.call(HAS_MODEL_LOADED, &[model])?;
+        Some(ret[0] != 0)
+    }
+
+    fn request_model(&mut self, model: u64) -> bool {
+        self.call(REQUEST_MODEL, &[model, 0]).is_some()
+    }
+
+    fn release_model(&mut self, model: u64) -> bool {
+        self.call(pedactivity::K_RELEASE_MODEL, &[model]).is_some()
+    }
+
+    fn create_phone(&mut self, _ped: u64, state: i32) -> bool {
+        let Some(cells) = self.entity_cells() else {
+            return false;
+        };
+        let args = [
+            cells[0],
+            cells[1],
+            0,
+            state as u32 as u64,
+            0.0f32.to_bits() as u64,
+            0,
+            pedactivity::K_FREE_ROAM_PHONE,
+            0,
+        ];
+        self.call(pedactivity::K_CREATE_PHONE, &args).is_some()
+    }
+
+    fn set_phone(&mut self, _ped: u64, state: i32) -> bool {
+        let Some(cells) = self.entity_cells() else {
+            return false;
+        };
+        let args = [cells[0], cells[1], state as u32 as u64];
+        self.call(pedactivity::K_SET_PHONE, &args).is_some()
+    }
+
+    fn destroy_phone(&mut self, _ped: u64) -> bool {
+        let Some(cells) = self.entity_cells() else {
+            return false;
+        };
+        let args = [cells[0], cells[1], 0, 0];
+        self.call(pedactivity::K_DESTROY_PHONE, &args).is_some()
+    }
+}
+
 impl ScriptEnv for HookEnv {
     fn now_ms(&self) -> u64 {
         now_ms()
@@ -126,7 +240,7 @@ impl ScriptEnv for HookEnv {
     }
 
     fn log_file(&self, line: &str) {
-        crate::logf!("{line}");
+        crate::log::write_file(crate::log::cut_line(line, LOGFILE_CUT));
     }
 
     fn my_server_id(&self) -> i32 {
@@ -243,6 +357,22 @@ impl ScriptEnv for HookEnv {
             return;
         }
         crate::input::block_pause();
+    }
+
+    fn phone_pose(&self, state: i32) -> Option<String> {
+        let Ok(mut requested) = self.phone_model_requested.lock() else {
+            return Some("the phone's state cannot be read".to_string());
+        };
+        let Ok(mut inv) = app().invoker.lock() else {
+            return Some("the phone's state cannot be read".to_string());
+        };
+        let build = app().game_build.load(Ordering::Acquire);
+        let mut host = HookPhone {
+            inv: &mut inv,
+            build,
+            me: None,
+        };
+        pedactivity::local_phone(&mut host, &mut requested, state).map(str::to_string)
     }
 
     fn measure_resource_text(&self, text: &str, size: f32) -> Option<f32> {
@@ -409,5 +539,164 @@ mod tests {
         assert_eq!(scale_text_width(&m, "hi", 12.0, unit), Some(want));
         let odd = vimp_ui::plain_measure(&m, "hi", 25.0) / unit;
         assert_eq!(scale_text_width(&m, "hi", 12.3, unit), Some(odd));
+    }
+
+    static PHONE_CALLS: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
+    static PHONE_STATE: std::sync::atomic::AtomicI32 =
+        std::sync::atomic::AtomicI32::new(-1);
+    static PHONE_LOADED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn record_call(ctx: *mut crate::natives::NativeContext) -> Vec<u64> {
+        let ctx = unsafe { &*ctx };
+        let args = (0..ctx.argc.max(0) as usize)
+            .map(|i| unsafe { *ctx.args.add(i) })
+            .collect::<Vec<_>>();
+        args
+    }
+
+    unsafe extern "system" fn h_phone_ped(ctx: *mut crate::natives::NativeContext) {
+        let ctx = &mut *ctx;
+        *ctx.ret.add(0) = 0xA;
+        *ctx.ret.add(1) = 0xB;
+    }
+
+    unsafe extern "system" fn h_phone_read(ctx: *mut crate::natives::NativeContext) {
+        let args = record_call(ctx);
+        PHONE_CALLS.lock().unwrap().push((pedactivity::K_READ_PHONE, args));
+        let ctx = &mut *ctx;
+        *ctx.ret.add(0) = PHONE_STATE.load(Ordering::Relaxed) as u32 as u64;
+    }
+
+    unsafe extern "system" fn h_phone_has(ctx: *mut crate::natives::NativeContext) {
+        let args = record_call(ctx);
+        PHONE_CALLS.lock().unwrap().push((HAS_MODEL_LOADED, args));
+        let ctx = &mut *ctx;
+        *ctx.ret.add(0) = u64::from(PHONE_LOADED.load(Ordering::Relaxed));
+    }
+
+    unsafe extern "system" fn h_phone_request(ctx: *mut crate::natives::NativeContext) {
+        let args = record_call(ctx);
+        PHONE_CALLS.lock().unwrap().push((REQUEST_MODEL, args));
+    }
+
+    unsafe extern "system" fn h_phone_release(ctx: *mut crate::natives::NativeContext) {
+        let args = record_call(ctx);
+        PHONE_CALLS
+            .lock()
+            .unwrap()
+            .push((pedactivity::K_RELEASE_MODEL, args));
+    }
+
+    unsafe extern "system" fn h_phone_create(ctx: *mut crate::natives::NativeContext) {
+        let args = record_call(ctx);
+        let state = args.get(3).copied().unwrap_or(0) as u32 as i32;
+        PHONE_CALLS
+            .lock()
+            .unwrap()
+            .push((pedactivity::K_CREATE_PHONE, args));
+        PHONE_STATE.store(state, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn h_phone_set(ctx: *mut crate::natives::NativeContext) {
+        let args = record_call(ctx);
+        let state = args.get(2).copied().unwrap_or(0) as u32 as i32;
+        PHONE_CALLS
+            .lock()
+            .unwrap()
+            .push((pedactivity::K_SET_PHONE, args));
+        PHONE_STATE.store(state, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn h_phone_destroy(ctx: *mut crate::natives::NativeContext) {
+        let args = record_call(ctx);
+        PHONE_CALLS
+            .lock()
+            .unwrap()
+            .push((pedactivity::K_DESTROY_PHONE, args));
+        PHONE_STATE.store(-1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn hook_phone_adapter_calls_model_and_phone_natives_with_entity_cells() {
+        PHONE_CALLS.lock().unwrap().clear();
+        PHONE_STATE.store(-1, Ordering::Relaxed);
+        PHONE_LOADED.store(false, Ordering::Relaxed);
+        let mut inv = Invoker::new(None);
+        inv.register(PLAYER_PED_ID, h_phone_ped);
+        inv.register(pedactivity::K_READ_PHONE, h_phone_read);
+        inv.register(HAS_MODEL_LOADED, h_phone_has);
+        inv.register(REQUEST_MODEL, h_phone_request);
+        inv.register(pedactivity::K_RELEASE_MODEL, h_phone_release);
+        inv.register(pedactivity::K_CREATE_PHONE, h_phone_create);
+        inv.register(pedactivity::K_SET_PHONE, h_phone_set);
+        inv.register(pedactivity::K_DESTROY_PHONE, h_phone_destroy);
+        let mut requested = 0u64;
+        let mut host = HookPhone {
+            inv: &mut inv,
+            build: pedactivity::K_HANDHELD_BUILD,
+            me: None,
+        };
+        assert_eq!(
+            pedactivity::local_phone(&mut host, &mut requested, 9),
+            Some("loading")
+        );
+        assert!(requested > 0);
+        PHONE_LOADED.store(true, Ordering::Relaxed);
+        assert_eq!(pedactivity::local_phone(&mut host, &mut requested, 9), None);
+        assert_eq!(pedactivity::local_phone(&mut host, &mut requested, 14), None);
+        assert_eq!(
+            pedactivity::local_phone(&mut host, &mut requested, pedactivity::K_MIRROR_ID as i32),
+            Some("not a phone state")
+        );
+        assert_eq!(
+            pedactivity::local_phone(&mut host, &mut requested, -1),
+            None
+        );
+        assert_eq!(requested, 0);
+        let calls = PHONE_CALLS.lock().unwrap().clone();
+        let ids: Vec<u64> = calls.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                pedactivity::K_READ_PHONE,
+                HAS_MODEL_LOADED,
+                REQUEST_MODEL,
+                pedactivity::K_READ_PHONE,
+                HAS_MODEL_LOADED,
+                pedactivity::K_CREATE_PHONE,
+                pedactivity::K_READ_PHONE,
+                pedactivity::K_SET_PHONE,
+                pedactivity::K_READ_PHONE,
+                pedactivity::K_DESTROY_PHONE,
+                pedactivity::K_RELEASE_MODEL,
+            ]
+        );
+        assert_eq!(calls[2].1, vec![pedactivity::K_FREE_ROAM_PHONE, 0]);
+        assert_eq!(
+            calls[5].1,
+            vec![
+                0xA,
+                0xB,
+                0,
+                9,
+                0,
+                0,
+                pedactivity::K_FREE_ROAM_PHONE,
+                0,
+            ]
+        );
+        assert_eq!(calls[7].1, vec![0xA, 0xB, 14]);
+        assert_eq!(calls[9].1, vec![0xA, 0xB, 0, 0]);
+        assert_eq!(calls[10].1, vec![pedactivity::K_FREE_ROAM_PHONE]);
+        let mut licensed = HookPhone {
+            inv: &mut inv,
+            build: 1,
+            me: None,
+        };
+        assert_eq!(
+            pedactivity::local_phone(&mut licensed, &mut requested, 9),
+            Some("not this game build")
+        );
     }
 }

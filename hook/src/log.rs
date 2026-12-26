@@ -95,6 +95,28 @@ pub fn open(path: &Path) -> bool {
     opened
 }
 
+pub fn cut_line(line: &str, max: usize) -> &str {
+    if line.len() <= max {
+        return line;
+    }
+    let mut end = max;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
+}
+
+pub fn write_file(line: &str) {
+    let stamped = format!("[{}] {}", stamp(), line);
+    let Ok(mut guard) = sink().lock() else {
+        return;
+    };
+    if let Some(file) = guard.file.as_mut() {
+        let _ = writeln!(file, "{stamped}");
+        let _ = file.flush();
+    }
+}
+
 pub fn write(level: Level, args: fmt::Arguments<'_>) {
     let mut message = String::new();
     if fmt::write(&mut message, args).is_err() {
@@ -215,5 +237,15 @@ mod tests {
             .find(|(level, text)| *level == Level::Warn && text.ends_with("] hello console"))
             .unwrap_or_else(|| panic!("missing line in {lines:?}"));
         assert!(found.1.starts_with('['));
+    }
+
+    #[test]
+    fn cut_line_keeps_max_bytes_on_a_char_boundary() {
+        assert_eq!(cut_line("abc", 3), "abc");
+        assert_eq!(cut_line("abcd", 3), "abc");
+        assert_eq!(cut_line("aé", 2), "a");
+        assert_eq!(cut_line("aéz", 3), "aé");
+        assert_eq!(cut_line("é", 1), "");
+        assert_eq!(cut_line("", 0), "");
     }
 }

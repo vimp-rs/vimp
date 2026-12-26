@@ -131,6 +131,131 @@ fn write_phone<H: Host>(host: &mut H, ped: Ped, action: Action, state: i32) -> b
     }
 }
 
+pub trait LocalPhone {
+    fn game_version(&mut self) -> u32;
+    fn tick_count(&mut self) -> u64;
+    fn player_ped(&mut self) -> Ped;
+    fn ped_valid(&mut self, ped: Ped) -> bool;
+    fn read_phone(&mut self, ped: Ped) -> Option<i32>;
+    fn has_model(&mut self, model: u64) -> Option<bool>;
+    fn request_model(&mut self, model: u64) -> bool;
+    fn release_model(&mut self, model: u64) -> bool;
+    fn create_phone(&mut self, ped: Ped, state: i32) -> bool;
+    fn set_phone(&mut self, ped: Ped, state: i32) -> bool;
+    fn destroy_phone(&mut self, ped: Ped) -> bool;
+}
+
+fn write_local_phone<H: LocalPhone + ?Sized>(host: &mut H, ped: Ped, action: Action, state: i32) -> bool {
+    match action {
+        Action::Make => host.create_phone(ped, state),
+        Action::Change => host.set_phone(ped, state),
+        Action::Drop => host.destroy_phone(ped),
+        Action::None => true,
+    }
+}
+
+pub fn local_phone<H: LocalPhone + ?Sized>(
+    host: &mut H,
+    model_requested: &mut u64,
+    state: i32,
+) -> Option<&'static str> {
+    if host.game_version() != K_HANDHELD_BUILD {
+        return Some("not this game build");
+    }
+    if state != handheld::AWAY && handheld::known(state) == handheld::AWAY {
+        return Some("not a phone state");
+    }
+    let me = host.player_ped();
+    if !host.ped_valid(me) {
+        return Some("no ped");
+    }
+    let Some(actual) = host.read_phone(me) else {
+        return Some("the phone's state cannot be read");
+    };
+    if state == handheld::AWAY {
+        if actual != handheld::AWAY && !write_local_phone(host, me, Action::Drop, handheld::AWAY) {
+            return Some("the game refused");
+        }
+        if *model_requested != 0 {
+            let _ = host.release_model(K_FREE_ROAM_PHONE);
+            *model_requested = 0;
+        }
+        return None;
+    }
+    if actual == state {
+        return None;
+    }
+    if actual == handheld::AWAY {
+        let Some(loaded) = host.has_model(K_FREE_ROAM_PHONE) else {
+            return Some("the model cannot be checked");
+        };
+        if !loaded {
+            if *model_requested == 0 && !host.request_model(K_FREE_ROAM_PHONE) {
+                return Some("the model cannot be asked for");
+            }
+            if *model_requested == 0 {
+                *model_requested = host.tick_count();
+            }
+            return Some("loading");
+        }
+        return if write_local_phone(host, me, Action::Make, state) {
+            None
+        } else {
+            Some("the game refused")
+        };
+    }
+    if write_local_phone(host, me, Action::Change, state) {
+        None
+    } else {
+        Some("the game refused")
+    }
+}
+
+struct ActivityPhone<'a, H: Host> {
+    host: &'a mut H,
+    release_failed: bool,
+}
+
+impl<H: Host> LocalPhone for ActivityPhone<'_, H> {
+    fn game_version(&mut self) -> u32 {
+        self.host.game_version()
+    }
+    fn tick_count(&mut self) -> u64 {
+        self.host.tick_count()
+    }
+    fn player_ped(&mut self) -> Ped {
+        self.host.player_ped_id()
+    }
+    fn ped_valid(&mut self, ped: Ped) -> bool {
+        self.host.ped_valid(ped)
+    }
+    fn read_phone(&mut self, ped: Ped) -> Option<i32> {
+        self.host.read_phone(ped)
+    }
+    fn has_model(&mut self, model: u64) -> Option<bool> {
+        self.host.has_model(model)
+    }
+    fn request_model(&mut self, model: u64) -> bool {
+        self.host.request_model(model)
+    }
+    fn release_model(&mut self, model: u64) -> bool {
+        let ok = self.host.release_model(model);
+        if !ok {
+            self.release_failed = true;
+        }
+        ok
+    }
+    fn create_phone(&mut self, ped: Ped, state: i32) -> bool {
+        self.host.create_phone(ped, state)
+    }
+    fn set_phone(&mut self, ped: Ped, state: i32) -> bool {
+        self.host.set_phone(ped, state)
+    }
+    fn destroy_phone(&mut self, ped: Ped) -> bool {
+        self.host.destroy_phone(ped)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PedActivity {
     pub handheld_enabled: bool,
@@ -250,55 +375,18 @@ impl PedActivity {
     }
 
     pub fn local_phone<H: Host>(&mut self, host: &mut H, state: i32) -> Option<&'static str> {
-        if host.game_version() != K_HANDHELD_BUILD {
-            return Some("not this game build");
-        }
-        if state != handheld::AWAY && handheld::known(state) == handheld::AWAY {
-            return Some("not a phone state");
-        }
-        let me = host.player_ped_id();
-        if !host.ped_valid(me) {
-            return Some("no ped");
-        }
-        let Some(actual) = host.read_phone(me) else {
-            return Some("the phone's state cannot be read");
+        let (out, release_failed) = {
+            let mut adapter = ActivityPhone {
+                host,
+                release_failed: false,
+            };
+            let out = local_phone(&mut adapter, &mut self.model_requested, state);
+            (out, adapter.release_failed)
         };
-        if state == handheld::AWAY {
-            if actual != handheld::AWAY
-                && !write_phone(host, me, Action::Drop, handheld::AWAY)
-            {
-                return Some("the game refused");
-            }
-            self.release_model(host);
-            return None;
+        if release_failed {
+            self.err_count += 1;
         }
-        if actual == state {
-            return None;
-        }
-        if actual == handheld::AWAY {
-            let Some(loaded) = host.has_model(K_FREE_ROAM_PHONE) else {
-                return Some("the model cannot be checked");
-            };
-            if !loaded {
-                if self.model_requested == 0 && !host.request_model(K_FREE_ROAM_PHONE) {
-                    return Some("the model cannot be asked for");
-                }
-                if self.model_requested == 0 {
-                    self.model_requested = host.tick_count();
-                }
-                return Some("loading");
-            }
-            return if write_phone(host, me, Action::Make, state) {
-                None
-            } else {
-                Some("the game refused")
-            };
-        }
-        if write_phone(host, me, Action::Change, state) {
-            None
-        } else {
-            Some("the game refused")
-        }
+        out
     }
 
     fn phone_fault<H: Host>(&mut self, host: &mut H, step: &str) {
@@ -2637,5 +2725,110 @@ mod tests {
         assert_eq!(h.create_calls.len(), 3);
         assert_eq!(s.err_count, 0);
         assert!(h.logs.is_empty());
+    }
+
+    struct LocalMock {
+        version: u32,
+        ped: Ped,
+        phone: Option<i32>,
+        loaded: Option<bool>,
+        has_calls: Vec<u64>,
+        request_calls: Vec<u64>,
+        release_calls: Vec<u64>,
+        created: Vec<(Ped, i32)>,
+        changed: Vec<(Ped, i32)>,
+        dropped: Vec<Ped>,
+    }
+
+    impl LocalMock {
+        fn new() -> Self {
+            LocalMock {
+                version: K_HANDHELD_BUILD,
+                ped: 9,
+                phone: Some(handheld::AWAY),
+                loaded: Some(false),
+                has_calls: Vec::new(),
+                request_calls: Vec::new(),
+                release_calls: Vec::new(),
+                created: Vec::new(),
+                changed: Vec::new(),
+                dropped: Vec::new(),
+            }
+        }
+    }
+
+    impl LocalPhone for LocalMock {
+        fn game_version(&mut self) -> u32 {
+            self.version
+        }
+        fn tick_count(&mut self) -> u64 {
+            4444
+        }
+        fn player_ped(&mut self) -> Ped {
+            self.ped
+        }
+        fn ped_valid(&mut self, ped: Ped) -> bool {
+            ped != 0
+        }
+        fn read_phone(&mut self, _ped: Ped) -> Option<i32> {
+            self.phone
+        }
+        fn has_model(&mut self, model: u64) -> Option<bool> {
+            self.has_calls.push(model);
+            self.loaded
+        }
+        fn request_model(&mut self, model: u64) -> bool {
+            self.request_calls.push(model);
+            true
+        }
+        fn release_model(&mut self, model: u64) -> bool {
+            self.release_calls.push(model);
+            true
+        }
+        fn create_phone(&mut self, ped: Ped, state: i32) -> bool {
+            self.created.push((ped, state));
+            self.phone = Some(state);
+            true
+        }
+        fn set_phone(&mut self, ped: Ped, state: i32) -> bool {
+            self.changed.push((ped, state));
+            self.phone = Some(state);
+            true
+        }
+        fn destroy_phone(&mut self, ped: Ped) -> bool {
+            self.dropped.push(ped);
+            self.phone = Some(handheld::AWAY);
+            true
+        }
+    }
+
+    #[test]
+    fn free_local_phone_loads_model_then_makes_changes_and_drops() {
+        let mut h = LocalMock::new();
+        let mut requested = 0;
+        assert_eq!(local_phone(&mut h, &mut requested, 9), Some("loading"));
+        assert_eq!(h.has_calls, vec![K_FREE_ROAM_PHONE]);
+        assert_eq!(h.request_calls, vec![K_FREE_ROAM_PHONE]);
+        assert_eq!(requested, 4444);
+        assert_eq!(local_phone(&mut h, &mut requested, 9), Some("loading"));
+        assert_eq!(h.request_calls.len(), 1);
+        h.loaded = Some(true);
+        assert_eq!(local_phone(&mut h, &mut requested, 9), None);
+        assert_eq!(h.created, vec![(9, 9)]);
+        assert_eq!(local_phone(&mut h, &mut requested, 9), None);
+        assert_eq!(local_phone(&mut h, &mut requested, 14), None);
+        assert_eq!(h.changed, vec![(9, 14)]);
+        assert_eq!(local_phone(&mut h, &mut requested, handheld::AWAY), None);
+        assert_eq!(h.dropped, vec![9]);
+        assert_eq!(h.release_calls, vec![K_FREE_ROAM_PHONE]);
+        assert_eq!(requested, 0);
+        h.loaded = None;
+        h.phone = Some(handheld::AWAY);
+        assert_eq!(
+            local_phone(&mut h, &mut requested, 9),
+            Some("the model cannot be checked")
+        );
+        h.ped = 0;
+        assert_eq!(local_phone(&mut h, &mut requested, 9), Some("no ped"));
     }
 }
