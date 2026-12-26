@@ -363,3 +363,4 @@ pub mod loadscreen_close;
 pub mod draw_commands;
 pub mod foot_report;
 pub mod foot_gate;
+pub mod foot_events;
