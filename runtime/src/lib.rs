@@ -360,3 +360,4 @@ pub mod f4_scoreboard;
 pub mod integrity_send;
 pub mod pads_probe;
 pub mod loadscreen_close;
+pub mod draw_commands;
