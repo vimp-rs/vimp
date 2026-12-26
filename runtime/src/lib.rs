@@ -355,3 +355,4 @@ pub mod own_pose;
 pub mod reliable_tick;
 pub mod stale_remotes;
 pub mod spawn_order;
+pub mod diag_report;
