@@ -351,3 +351,4 @@ pub mod stream_live;
 pub mod input_frame;
 pub mod world_marker;
 pub mod dll_detach;
+pub mod own_pose;
