@@ -379,6 +379,7 @@ pub mod foot_plan;
 pub mod foot_order;
 pub mod foot_follow;
 pub mod foot_place_end;
+pub mod foot_drive;
 pub mod spawn_worker;
 pub mod pass_tick;
 pub mod script_env;
