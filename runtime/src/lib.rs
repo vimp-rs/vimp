@@ -402,3 +402,4 @@ pub mod script_env_world;
 pub mod script_env_tuning;
 pub mod tick_head;
 pub mod tick_net;
+pub mod tick_pose;
