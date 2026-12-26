@@ -84,6 +84,7 @@ pub struct App {
     pub frontend: Mutex<vimp_client::frontend::Frontend>,
     pub presence: Mutex<vimp_client::discord_presence::Mailbox>,
     pub markers: Mutex<vimp_client::script_env_marker::EnvMarkerState>,
+    pub slowmo: Mutex<vimp_client::slowmo::State>,
     pub profiler: Mutex<Profiler>,
     pub voice: VoiceHost,
     pub scripts: ScriptRegistry,
@@ -371,6 +372,7 @@ pub fn app() -> &'static App {
             frontend: Mutex::new(vimp_client::frontend::Frontend::new()),
             presence: Mutex::new(vimp_client::discord_presence::Mailbox::new()),
             markers: Mutex::new(vimp_client::script_env_marker::EnvMarkerState::default()),
+            slowmo: Mutex::new(vimp_client::slowmo::State::new()),
             profiler: Mutex::new(Profiler::new()),
             voice: VoiceHost::new(),
             scripts: ScriptRegistry::new(),
@@ -995,6 +997,7 @@ fn tick_guarded(info: TickInfo) {
         let base = app.game_base.load(Ordering::Acquire) as u64;
         let build = app.game_build.load(Ordering::Acquire);
         crate::frontend::step(&app.frontend, base, build);
+        crate::slowmo::step(&app, base, now);
     }
     if quit {
         unsafe { TerminateProcess(GetCurrentProcess(), 0) };

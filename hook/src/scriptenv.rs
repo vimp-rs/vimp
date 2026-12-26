@@ -464,6 +464,26 @@ impl ScriptEnv for HookEnv {
         crate::marker::remove(&mut inv, &mut markers, id)
     }
 
+    fn set_idle_cam_enabled(&self, resource: &str, enabled: bool) {
+        if let Ok(mut state) = app().slowmo.lock() {
+            vimp_client::script_env_slowmo::set_idle_cam_enabled(&mut state, resource, enabled);
+        }
+    }
+
+    fn is_idle_cam_enabled(&self) -> bool {
+        app()
+            .slowmo
+            .lock()
+            .map(|state| vimp_client::script_env_slowmo::is_idle_cam_enabled(&state))
+            .unwrap_or(false)
+    }
+
+    fn idle_cam_resource_stopped(&self, resource: &str) {
+        if let Ok(mut state) = app().slowmo.lock() {
+            vimp_client::script_env_slowmo::idle_cam_resource_stopped(&mut state, resource);
+        }
+    }
+
     fn voice_state(&self) -> Option<voice::State> {
         app().voice_state_now.lock().ok().and_then(|g| g.clone())
     }
@@ -836,5 +856,31 @@ mod tests {
         *app().markers.lock().unwrap() =
             vimp_client::script_env_marker::EnvMarkerState::default();
         *app().invoker.lock().unwrap() = Invoker::new(None);
+    }
+
+    #[test]
+    fn idle_cam_provider_tracks_the_owning_resource_on_the_shared_slowmo_state() {
+        let env = HookEnv::new(
+            "a:1".to_string(),
+            "n".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "0".to_string(),
+            true,
+            String::new(),
+        );
+        *app().slowmo.lock().unwrap() = vimp_client::slowmo::State::new();
+        assert!(!env.is_idle_cam_enabled());
+        env.set_idle_cam_enabled("res-a", true);
+        assert!(env.is_idle_cam_enabled());
+        assert_eq!(app().slowmo.lock().unwrap().idle_cam_owner, "res-a");
+        env.idle_cam_resource_stopped("res-b");
+        assert!(env.is_idle_cam_enabled());
+        env.set_idle_cam_enabled("res-b", true);
+        assert_eq!(app().slowmo.lock().unwrap().idle_cam_owner, "res-b");
+        env.idle_cam_resource_stopped("res-b");
+        assert!(!env.is_idle_cam_enabled());
+        assert_eq!(app().slowmo.lock().unwrap().idle_cam_owner, "");
+        *app().slowmo.lock().unwrap() = vimp_client::slowmo::State::new();
     }
 }

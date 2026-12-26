@@ -33,6 +33,8 @@ pub mod scriptenv;
 #[cfg(windows)]
 pub mod session;
 #[cfg(windows)]
+pub mod slowmo;
+#[cfg(windows)]
 pub mod spawn;
 
 pub use api::{Entity, KeyboardHandler, Object, Ped, ScriptMain, Vehicle, Vector3, VhPad};
