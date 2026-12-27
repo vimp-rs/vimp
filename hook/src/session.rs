@@ -108,6 +108,7 @@ pub struct App {
     pub my_id: AtomicI32,
     pub input_taken: AtomicBool,
     pub script_out: Mutex<Vec<(u8, Vec<u8>)>>,
+    pub notices: Mutex<Vec<(String, String, u32)>>,
     pub net_pending: AtomicUsize,
     pub server_endpoint: Mutex<String>,
     pub clock_have: AtomicBool,
@@ -396,6 +397,7 @@ pub fn app() -> &'static App {
             my_id: AtomicI32::new(-1),
             input_taken: AtomicBool::new(false),
             script_out: Mutex::new(Vec::new()),
+            notices: Mutex::new(Vec::new()),
             net_pending: AtomicUsize::new(0),
             server_endpoint: Mutex::new(String::new()),
             clock_have: AtomicBool::new(false),
@@ -555,6 +557,14 @@ pub fn show_notification(text: &str) {
     app().overlay.lock().unwrap().notify(text, now);
 }
 
+pub fn worker_notice(strong: &str, rest: &str, colour: u32) {
+    if let Ok(mut q) = app().notices.lock() {
+        if q.len() < 64 {
+            q.push((strong.to_string(), rest.to_string(), colour));
+        }
+    }
+}
+
 pub fn game_version() -> u32 {
     app().game_build.load(Ordering::Acquire)
 }
@@ -635,6 +645,7 @@ fn sync_script_cache(app: &App, client: &ClientShell) {
         .store(runtime.net().reliable_pending(), Ordering::Relaxed);
     let id = runtime.player_id().map(i32::from).unwrap_or(-1);
     app.my_id.store(id, Ordering::Relaxed);
+    crate::script_worker::sync_remote_world(id, runtime.world());
     let endpoint = if id >= 0 {
         client.link.peer().map(|peer| peer.to_string()).unwrap_or_default()
     } else {
@@ -740,6 +751,11 @@ fn tick_guarded(info: TickInfo) {
     let offline;
     {
         let mut client = app.client.lock().unwrap();
+        if let Ok(mut q) = app.notices.lock() {
+            for (strong, rest, colour) in q.drain(..) {
+                client.ui.notice(strong, rest, colour);
+            }
+        }
         let running: Vec<String> = client
             .link
             .runtime()
@@ -1021,7 +1037,9 @@ fn tick_guarded(info: TickInfo) {
         if reload_key {
             request_reload();
         }
+        crate::script_worker::tick_pre(now);
         app.scripts.run_due(now);
+        crate::script_worker::tick_post(now);
         if app.reload.swap(false, Ordering::AcqRel) {
             reload_plugins();
         }
@@ -1318,6 +1336,14 @@ fn start_inner() {
         .unwrap_or_else(|| "0".to_string());
     let nui_host = vimp_client::config::option_value(ini.as_ref(), "nui_host")
         .unwrap_or_default();
+    let pending_guard = vimp_client::config::option_value(ini.as_ref(), "pending_guard")
+        .unwrap_or_else(|| "1".to_string());
+    let ped_guard = vimp_client::config::option_value(ini.as_ref(), "ped_guard")
+        .unwrap_or_else(|| "1".to_string());
+    crate::script_worker::configure(
+        crate::script_worker::parse_pending_mode(&pending_guard),
+        crate::script_worker::parse_ped_guard(&ped_guard),
+    );
     let script_dir = hook_dir.to_string_lossy().into_owned();
     let script_env = Arc::new(crate::scriptenv::HookEnv::new(
         options.server.clone(),
@@ -1393,6 +1419,14 @@ fn start_inner() {
     app().game_base.store(game.base, Ordering::Release);
     app().game_size.store(game.size, Ordering::Release);
     app().game_build.store(game.build, Ordering::Release);
+    register_script(
+        crate::script_worker::WORKER_MODULE_SPAWN,
+        crate::script_worker::spawn_worker_main_entry(),
+    );
+    register_script(
+        crate::script_worker::WORKER_MODULE_MAP,
+        crate::script_worker::map_worker_main_entry(),
+    );
     let target = ped as *const u8;
     let mut detour = match unsafe { RawDetour::new(target, hk_player_ped_id as *const u8) } {
         Ok(detour) => detour,

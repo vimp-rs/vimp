@@ -484,6 +484,102 @@ impl ScriptEnv for HookEnv {
         }
     }
 
+    fn ask_vehicle(&self, resource: &str, model: u64, x: f32, y: f32, z: f32, heading: f32) -> i32 {
+        crate::script_worker::env_ask_vehicle(resource, model, x, y, z, heading)
+    }
+
+    fn vehicle_result(&self, resource: &str, ticket: i32, out: &mut Entity, consume: bool) -> i32 {
+        let mut key = if out.valid() {
+            crate::script_worker::key_of(*out)
+        } else {
+            0
+        };
+        let state = crate::script_worker::env_vehicle_result(resource, ticket, &mut key, consume);
+        if key != 0 {
+            *out = crate::script_worker::entity_of(key);
+        }
+        state
+    }
+
+    fn vehicle_jobs_resource_stopped(&self, resource: &str) {
+        crate::script_worker::env_vehicle_jobs_resource_stopped(resource);
+    }
+
+    fn ask_ped(&self, resource: &str, model: u64, x: f32, y: f32, z: f32, heading: f32) -> i32 {
+        crate::script_worker::env_ask_ped(resource, model, x, y, z, heading)
+    }
+
+    fn peds_resource_stopped(&self, resource: &str) {
+        crate::script_worker::env_peds_resource_stopped(resource);
+    }
+
+    fn delete_ped(&self, ped: Entity) -> bool {
+        let key = crate::script_worker::key_of(ped);
+        key != 0 && crate::script_worker::env_delete_ped(key)
+    }
+
+    fn ped_takes_orders(&self, ped: Entity) -> bool {
+        let key = crate::script_worker::key_of(ped);
+        key != 0 && crate::script_worker::env_ped_takes_orders(key)
+    }
+
+    fn ask_object(
+        &self,
+        model: u64,
+        x: f32,
+        y: f32,
+        z: f32,
+        dynamic: bool,
+        shared: bool,
+    ) -> i32 {
+        crate::script_worker::env_ask_object(model, x, y, z, dynamic, shared)
+    }
+
+    fn object_result(&self, ticket: i32, out: &mut Entity) -> i32 {
+        let mut key = 0u64;
+        let state = crate::script_worker::env_object_result(ticket, &mut key);
+        if key != 0 {
+            *out = crate::script_worker::entity_of(key);
+        }
+        state
+    }
+
+    fn attached(&self, attach: &vimp_client::scripts::env::Attach) {
+        crate::script_worker::env_attached(attach);
+    }
+
+    fn map_load(&self, resource: &str, path: &str, text: &[u8], why: &mut String) -> bool {
+        crate::script_worker::env_map_load(resource, path, text, why)
+    }
+
+    fn map_unload(&self, resource: &str) {
+        crate::script_worker::env_map_unload(resource);
+    }
+
+    fn model_name_hash(&self, entity: Entity) -> u32 {
+        crate::script_worker::env_model_name_hash(entity)
+    }
+
+    fn loaded_vehicle_models(&self) -> Vec<vimp_client::scripts::env::LoadedModel> {
+        crate::script_worker::env_loaded_vehicle_models()
+    }
+
+    fn ask_player_model(&self, model: u64) -> i32 {
+        crate::script_worker::env_ask_player_model(model)
+    }
+
+    fn player_model_state(&self) -> i32 {
+        crate::script_worker::env_player_model_state()
+    }
+
+    fn networked(&self) -> Vec<vimp_client::scripts::env::Networked> {
+        crate::script_worker::env_networked()
+    }
+
+    fn pool(&self, kind: i32) -> Vec<Entity> {
+        crate::script_worker::env_pool(kind)
+    }
+
     fn voice_state(&self) -> Option<voice::State> {
         app().voice_state_now.lock().ok().and_then(|g| g.clone())
     }
@@ -858,6 +954,34 @@ mod tests {
         *app().invoker.lock().unwrap() = Invoker::new(None);
     }
 
+    #[test]
+    fn worker_providers_delegate_entity_and_ticket_calls() {
+        let env = HookEnv::new(
+            "a:1".to_string(),
+            "n".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "0".to_string(),
+            true,
+            String::new(),
+        );
+        let ticket = env.ask_object(0x4321, 1.0, 2.0, 3.0, true, false);
+        assert!(ticket > 0);
+        let mut out = Entity::default();
+        assert_eq!(env.object_result(ticket, &mut out), 0);
+        assert!(!out.valid());
+        assert_eq!(env.object_result(ticket + 5000, &mut out), -1);
+        assert!(env.ask_player_model(0x55) <= 1);
+        assert!(matches!(env.player_model_state(), -2..=0x55));
+        let ped = env.ask_ped("test-res-hookenv-ped", 0x222, 0.0, 0.0, 0.0, 1.0);
+        assert!(ped > 0);
+        assert!(!env.delete_ped(Entity::default()));
+        env.peds_resource_stopped("test-res-hookenv-ped");
+        env.vehicle_jobs_resource_stopped("test-res-hookenv-car");
+        env.map_unload("test-res-hookenv-map");
+        assert!(env.networked().is_empty());
+        assert!(env.pool(2).is_empty());
+    }
     #[test]
     fn idle_cam_provider_tracks_the_owning_resource_on_the_shared_slowmo_state() {
         let env = HookEnv::new(

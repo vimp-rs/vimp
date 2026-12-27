@@ -36,6 +36,8 @@ pub mod session;
 pub mod slowmo;
 #[cfg(windows)]
 pub mod spawn;
+#[cfg(windows)]
+pub mod script_worker;
 
 pub use api::{Entity, KeyboardHandler, Object, Ped, ScriptMain, Vehicle, Vector3, VhPad};
 pub use detour::{DetourError, RawDetour};
