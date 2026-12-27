@@ -35,6 +35,8 @@ pub mod providers;
 pub mod present;
 #[cfg(windows)]
 pub mod process;
+#[cfg(windows)]
+pub mod push_stage;
 pub mod schedule;
 #[cfg(windows)]
 pub mod scriptenv;

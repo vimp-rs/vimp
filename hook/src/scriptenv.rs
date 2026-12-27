@@ -296,6 +296,10 @@ impl ScriptEnv for HookEnv {
         true
     }
 
+    fn ask_control(&self, net: i32) {
+        crate::push_stage::ask_control(net);
+    }
+
     fn devtools_off(&self) -> bool {
         app().devtools_off.load(Ordering::Relaxed)
     }

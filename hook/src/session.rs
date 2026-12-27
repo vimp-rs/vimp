@@ -1038,6 +1038,7 @@ fn tick_guarded(info: TickInfo) {
     if offline {
         crate::sign::left_server();
         crate::plate::left_server();
+        crate::push_stage::reset();
     } else {
         crate::sign::on_server();
         crate::plate::on_server();
@@ -1048,6 +1049,7 @@ fn tick_guarded(info: TickInfo) {
         app.scripts.run_due(now);
         crate::script_worker::tick_post(now);
         crate::script_worker::tick_spawn(now);
+        crate::push_stage::push_step(now);
         if app.reload.swap(false, Ordering::AcqRel) {
             reload_plugins();
         }
