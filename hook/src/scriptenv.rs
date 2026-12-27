@@ -2,7 +2,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use vimp_client::pedactivity::{self, LocalPhone};
-use vimp_client::scripts::env::{Entity, ScriptEnv, Shared as SharedEntity, WorldMarkerSpec};
+use vimp_client::scripts::env::{
+    Entity, Remote, ScriptEnv, Shared as SharedEntity, WorldMarkerSpec,
+};
 use vimp_client::script_env_core::LOGFILE_CUT;
 use vimp_client::voice;
 
@@ -10,7 +12,6 @@ use crate::api::{Entity as NativeEntity, PLAYER_PED_ID};
 use crate::natives::{Invoker, NATIVE_RET_CELLS};
 use crate::session::app;
 
-const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
 const VK_UP: i32 = 0x26;
 const HAS_MODEL_LOADED: u64 = 0x622A_2E49_ED7C_4747;
 const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
@@ -74,17 +75,6 @@ fn now_ms() -> u64 {
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
 }
 
-fn decode_entity(ret: &[u64; NATIVE_RET_CELLS]) -> Entity {
-    Entity { a: ret[0], b: ret[1] }
-}
-
-fn decode_vec3(ret: &[u64; NATIVE_RET_CELLS]) -> [f32; 3] {
-    [
-        f32::from_bits(ret[0] as u32),
-        f32::from_bits((ret[0] >> 32) as u32),
-        f32::from_bits(ret[1] as u32),
-    ]
-}
 
 fn server_time_of(have: bool, offset: i64, now: u64) -> Option<i64> {
     if !have {
@@ -273,31 +263,12 @@ impl ScriptEnv for HookEnv {
         }
     }
 
+    fn remotes(&self) -> Vec<Remote> {
+        crate::script_worker::env_remotes()
+    }
+
     fn shared(&self) -> Vec<SharedEntity> {
-        let mut inv = match app().invoker.lock() {
-            Ok(g) => g,
-            Err(_) => return Vec::new(),
-        };
-        if !inv.native_exists(PLAYER_PED_ID) {
-            return Vec::new();
-        }
-        let ped = decode_entity(&inv.invoke(PLAYER_PED_ID, &[]));
-        if !ped.valid() {
-            return Vec::new();
-        }
-        let args = [ped.a, ped.b, 0];
-        if !inv.native_exists(GET_ENTITY_COORDS) {
-            return Vec::new();
-        }
-        let coords = inv.invoke(GET_ENTITY_COORDS, &args);
-        if inv.last_fault() != 0 {
-            return Vec::new();
-        }
-        let mut pos = decode_vec3(&coords);
-        if !pos.iter().all(|v| v.is_finite()) {
-            pos = [0.0; 3];
-        }
-        vec![SharedEntity { entity: ped, kind: 1, pos }]
+        crate::script_worker::env_shared()
     }
 
     fn keys_taken(&self) -> bool {

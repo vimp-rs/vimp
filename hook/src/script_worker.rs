@@ -7,7 +7,7 @@ use vimp_client::scripts::env::{Attach, Entity as EnvEntity, LoadedModel};
 use vimp_client::spawn_flow::SpawnRemote;
 use vimp_client::{
     mapper, pendingguard, player_model, props, propsync, remote_cleanup, script_env_jobs,
-    script_env_props, script_jobs, script_world, spawn_flow, spawn_worker,
+    script_env_lists, script_env_props, script_jobs, script_world, spawn_flow, spawn_worker,
 };
 
 use crate::api::{Entity, Vector3};
@@ -354,6 +354,7 @@ pub struct WorkerHostState {
     pub pending_mode: i32,
     pub remotes: BTreeMap<u16, SpawnRemote>,
     pub world: script_world::World,
+    pub remote_names: BTreeMap<u16, String>,
     pub my_vehicles: BTreeSet<u64>,
 }
 
@@ -371,6 +372,7 @@ impl Default for WorkerHostState {
             pending_mode: 1,
             remotes: BTreeMap::new(),
             world: script_world::World::default(),
+            remote_names: BTreeMap::new(),
             my_vehicles: BTreeSet::new(),
         }
     }
@@ -1559,7 +1561,9 @@ pub fn sync_remote_world(my_id: i32, world: &vimp_client::world::RemoteWorld) {
     let state = unsafe { &mut *worker().get() };
     state.world.my_id = my_id;
     state.world.remotes.clear();
+    state.remote_names.clear();
     for player in world.players() {
+        state.remote_names.insert(player.net, player.name.clone());
         state.world.remotes.insert(
             player.net,
             script_world::WorldRemote {
@@ -1656,6 +1660,131 @@ fn collect_networked(host: &mut WorkerHost<'_, ProdBackend>, world: &script_worl
         add_networked_key(host, &mut out, person.entity, person.net, vimp_client::wire::ENTITY_PED);
     }
     out
+}
+
+struct ListsHost<'a> {
+    state: *mut WorkerHostState,
+    backend: &'a mut ProdBackend,
+}
+
+impl ListsHost<'_> {
+    fn raw(&self, key: u64) -> vimp_client::pedbody::Entity {
+        let e = unsafe { (*self.state).intern.entity(key) };
+        vimp_client::pedbody::Entity { a: e.a, b: e.b }
+    }
+
+    fn call(&mut self, id: u64, args: &[u64]) -> Option<[u64; 4]> {
+        self.backend.call_native(id, args)
+    }
+}
+
+impl script_env_lists::Host for ListsHost<'_> {
+    fn player_ped(&mut self) -> vimp_client::pedbody::Entity {
+        match self.call(PLAYER_PED_ID, &[]) {
+            Some(r) => vimp_client::pedbody::Entity { a: r[0], b: r[1] },
+            None => vimp_client::pedbody::Entity::default(),
+        }
+    }
+
+    fn entity_exists(&mut self, e: vimp_client::pedbody::Entity) -> bool {
+        e.valid()
+            && self
+                .call(DOES_ENTITY_EXIST, &[e.a, e.b])
+                .is_some_and(|r| r[0] != 0)
+    }
+
+    fn entity_coords(&mut self, e: vimp_client::pedbody::Entity) -> [f32; 3] {
+        self.call(GET_ENTITY_COORDS, &[e.a, e.b, 0])
+            .map(|r| unpack_vec(&r))
+            .unwrap_or([0.0; 3])
+    }
+
+    fn remotes(&mut self) -> Vec<script_env_lists::RemoteRow> {
+        let state = unsafe { &*self.state };
+        state
+            .world
+            .remotes
+            .iter()
+            .map(|(&net, rm)| script_env_lists::RemoteRow {
+                net,
+                name: state.remote_names.get(&net).cloned().unwrap_or_default(),
+                kind: rm.kind,
+                spawned: rm.spawned,
+                left: rm.left,
+                ped: self.raw(rm.ped),
+            })
+            .collect()
+    }
+
+    fn my_vehicles(&mut self) -> Vec<vimp_client::pedbody::Entity> {
+        let state = unsafe { &*self.state };
+        state
+            .world
+            .my_vehicles
+            .values()
+            .map(|e| self.raw(e.entity))
+            .collect()
+    }
+
+    fn traffic_mine(&mut self) -> Vec<vimp_client::pedbody::Entity> {
+        let state = unsafe { &*self.state };
+        state
+            .world
+            .traffic
+            .values()
+            .map(|e| self.raw(e.entity))
+            .collect()
+    }
+
+    fn npc_mine(&mut self) -> Vec<vimp_client::pedbody::Entity> {
+        let state = unsafe { &*self.state };
+        state
+            .world
+            .npcs
+            .values()
+            .map(|e| self.raw(e.entity))
+            .collect()
+    }
+}
+
+pub fn env_remotes() -> Vec<vimp_client::scripts::env::Remote> {
+    with_host(|host, state| {
+        let mut lists = ListsHost {
+            state,
+            backend: &mut *host.backend,
+        };
+        script_env_lists::env_remotes(&mut lists)
+            .into_iter()
+            .map(|r| vimp_client::scripts::env::Remote {
+                id: r.id,
+                name: r.name,
+                ped: EnvEntity {
+                    a: r.ped.a,
+                    b: r.ped.b,
+                },
+            })
+            .collect()
+    })
+}
+
+pub fn env_shared() -> Vec<vimp_client::scripts::env::Shared> {
+    with_host(|host, state| {
+        let mut lists = ListsHost {
+            state,
+            backend: &mut *host.backend,
+        };
+        script_env_lists::env_shared(&mut lists)
+            .into_iter()
+            .map(|s| vimp_client::scripts::env::Shared {
+                entity: EnvEntity {
+                    a: s.entity.a,
+                    b: s.entity.b,
+                },
+                kind: s.kind,
+                pos: s.pos,
+            })
+            .collect()
+    })
 }
 
 pub fn env_networked() -> Vec<vimp_client::scripts::env::Networked> {
@@ -2225,15 +2354,27 @@ mod tests {
     fn sync_remote_world_copies_player_metadata() {
         let mut world = vimp_client::world::RemoteWorld::new(5000);
         world.set_entity(9, 9, vimp_client::wire::ENTITY_PLAYER, 10);
+        world.apply_node(9, vimp_client::wire::NODE_IDENTITY, 1, b"Ben", 11);
         sync_remote_world(42, &world);
         let state = unsafe { &mut *worker().get() };
         assert_eq!(state.world.my_id, 42);
         assert_eq!(state.world.remotes.len(), 1);
+        assert_eq!(state.remote_names.get(&9).map(String::as_str), Some("Ben"));
         let rm = state.world.remotes.get(&9).unwrap();
         assert_eq!((rm.kind, rm.ped, rm.spawned, rm.left), (vimp_client::wire::ENTITY_PLAYER, 0, false, false));
+        let remotes = env_remotes();
+        assert_eq!(
+            remotes,
+            vec![vimp_client::scripts::env::Remote {
+                id: 9,
+                name: "Ben".into(),
+                ped: EnvEntity::default(),
+            }]
+        );
         sync_remote_world(-1, &vimp_client::world::RemoteWorld::new(5000));
         assert!(state.world.remotes.is_empty());
         assert_eq!(state.world.my_id, -1);
+        assert!(state.remote_names.is_empty());
     }
     #[test]
     fn worker_entries_are_script_mains() {
