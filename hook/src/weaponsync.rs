@@ -776,6 +776,49 @@ pub fn remove_weapon(ped: EnvEntity, item: u32) -> i32 {
     remove_weapon_with(sync, &mut backend, ped, item)
 }
 
+fn with_live_sync<R>(f: impl FnOnce(&mut ws::WeaponSync, &mut Host<'_, ProdBackend>) -> R) -> R {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let sync = guard.get_or_insert_with(ws::WeaponSync::new);
+    let mut backend = ProdBackend;
+    let mut host = Host::new(&mut backend);
+    f(sync, &mut host)
+}
+
+pub(crate) fn live_on() -> bool {
+    with_live_sync(|sync, host| sync.on(host))
+}
+
+pub(crate) fn live_inventory_of(id: u32) -> u64 {
+    with_live_sync(|sync, host| sync.inventory_of(host, id))
+}
+
+pub(crate) fn live_weapon_exists(hash: u32) -> bool {
+    with_live_sync(|sync, host| sync.weapon_exists(host, hash))
+}
+
+pub(crate) fn live_each_item_hashes(inv: u64) -> Option<Vec<u32>> {
+    with_live_sync(|_, host| {
+        let mut out = Vec::new();
+        let ok = ws::each_item(host, inv, &mut |_, _, hash| {
+            out.push(hash);
+            true
+        });
+        if ok {
+            Some(out)
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn live_find_item(inv: u64, hash: u32) -> bool {
+    with_live_sync(|sync, host| sync.find_item(host, inv, hash) != 0)
+}
+
+pub(crate) fn live_add_weapon_item(inv: u64, hash: u32, ammo: u32) -> bool {
+    with_live_sync(|sync, host| sync.add_weapon_item(host, inv, hash, ammo))
+}
+
 #[cfg(test)]
 pub(crate) fn reset_for_tests() {
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;

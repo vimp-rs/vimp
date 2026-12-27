@@ -364,6 +364,8 @@ pub struct WorkerHostState {
     pub lateness: BTreeMap<u16, jitter::Lateness>,
     pub appearances: BTreeMap<u16, (u16, Vec<u8>)>,
     pub remote_veh_net: BTreeMap<u16, u16>,
+    pub remote_dead: BTreeMap<u16, bool>,
+    pub remote_weapon: BTreeMap<u16, u64>,
     pub seen_ms: BTreeMap<u16, u64>,
     pub stale_since: BTreeMap<u16, u64>,
     pub player_occurrences: u64,
@@ -392,6 +394,8 @@ impl Default for WorkerHostState {
             lateness: BTreeMap::new(),
             appearances: BTreeMap::new(),
             remote_veh_net: BTreeMap::new(),
+            remote_dead: BTreeMap::new(),
+            remote_weapon: BTreeMap::new(),
             seen_ms: BTreeMap::new(),
             stale_since: BTreeMap::new(),
             player_occurrences: 0,
@@ -1833,6 +1837,8 @@ pub fn sync_remote_world_with<B: WorkerBackend>(
         st.world.remotes.clear();
         st.remote_names.clear();
         st.remote_veh_net.clear();
+        st.remote_dead.clear();
+        st.remote_weapon.clear();
         if my_id < 0 {
             st.remotes.clear();
             st.appearances.clear();
@@ -1848,6 +1854,8 @@ pub fn sync_remote_world_with<B: WorkerBackend>(
         String,
         u64,
         u16,
+        bool,
+        u64,
         Option<(u16, Vec<u8>)>,
         Vec<(u32, wire::Pose)>,
     )> = world
@@ -1886,13 +1894,15 @@ pub fn sync_remote_world_with<B: WorkerBackend>(
                 player.name.clone(),
                 seen,
                 player.veh_net,
+                player.dead,
+                player.weapon,
                 appearance,
                 samples,
             )
         })
         .collect();
     let mut present = BTreeSet::new();
-    for (net, owner, kind, name, seen, veh_net, appearance, samples) in players {
+    for (net, owner, kind, name, seen, veh_net, dead, weapon, appearance, samples) in players {
         present.insert(net);
         let prev = unsafe { (*raw).remotes.remove(&net) };
         let is_new = prev.as_ref().is_none_or(|old| old.spawn.left);
@@ -1921,6 +1931,8 @@ pub fn sync_remote_world_with<B: WorkerBackend>(
         let prev_seen = unsafe { (*raw).seen_ms.insert(net, seen) };
         unsafe {
             (*raw).remote_veh_net.insert(net, veh_net);
+            (*raw).remote_dead.insert(net, dead);
+            (*raw).remote_weapon.insert(net, weapon);
             (*raw).world.net_owner.insert(net, owner);
         }
         if kind == wire::ENTITY_PED && rm.name.is_empty() {
@@ -3055,6 +3067,8 @@ mod tests {
         assert_eq!(world_my_id(), 0);
         assert_eq!(net_owner(9), None);
         assert!(state.remote_names.is_empty());
+        assert!(state.remote_dead.is_empty());
+        assert!(state.remote_weapon.is_empty());
     }
     #[test]
     fn worker_entries_are_script_mains() {
@@ -3146,6 +3160,8 @@ mod tests {
         world.set_entity(9, 9, wire::ENTITY_PLAYER, 100);
         world.apply_node(9, wire::NODE_IDENTITY, 1, b"Ben", 100);
         world.apply_node(9, wire::NODE_APPEARANCE, 1, &0x1234u64.to_le_bytes(), 100);
+        world.apply_node(9, wire::NODE_HEALTH, 1, &vimp_proto::health(35, true), 100);
+        world.apply_node(9, wire::NODE_WEAPON, 1, &vimp_proto::weapon(0xABCD, true), 100);
         assert!(world.apply_legacy_pose(9, 100, pose([1.0, 2.0, 3.0], 0.5), 200));
         assert!(world.apply_legacy_pose(9, 133, pose([4.0, 5.0, 6.0], 0.75), 233));
         {
@@ -3172,6 +3188,8 @@ mod tests {
         assert_eq!(rm.spawn.timing.samples[0].1.pos, [1.0, 2.0, 3.0]);
         assert_eq!(rm.spawn.timing.samples[1].1.pos, [4.0, 5.0, 6.0]);
         assert_eq!(state.remote_names.get(&9).map(String::as_str), Some("Ben"));
+        assert_eq!(state.remote_dead.get(&9).copied(), Some(true));
+        assert_eq!(state.remote_weapon.get(&9).copied(), Some(0xABCD));
         assert_eq!(state.world.net_owner.get(&9).copied(), Some(9));
         assert_eq!(state.world.remotes.get(&9).unwrap().kind, wire::ENTITY_PLAYER);
         assert!(!state.world.remotes.get(&9).unwrap().spawned);

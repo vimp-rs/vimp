@@ -109,6 +109,7 @@ pub struct App {
     pub my_id: AtomicI32,
     pub input_taken: AtomicBool,
     pub typing: AtomicBool,
+    pub menu_open: AtomicBool,
     pub script_out: Mutex<Vec<(u8, Vec<u8>)>>,
     pub script_nodes: Mutex<Vec<(u16, u8, u16, Vec<u8>)>>,
     pub script_claims: Mutex<Vec<(u16, u8)>>,
@@ -402,6 +403,7 @@ pub fn app() -> &'static App {
             my_id: AtomicI32::new(-1),
             input_taken: AtomicBool::new(false),
             typing: AtomicBool::new(false),
+            menu_open: AtomicBool::new(false),
             script_out: Mutex::new(Vec::new()),
             script_nodes: Mutex::new(Vec::new()),
             script_claims: Mutex::new(Vec::new()),
@@ -959,6 +961,10 @@ fn tick_guarded(info: TickInfo) {
             let outcome = client.step(now, &mut env);
             quit |= outcome.quit;
             app.typing.store(client.chat.typing, Ordering::Relaxed);
+            app.menu_open.store(
+                client.menu.active() || client.menu.closing_key != 0,
+                Ordering::Relaxed,
+            );
             flush_script_blobs(&mut client);
             flush_script_nodes(&mut client);
             flush_script_claims(&mut client);
@@ -1106,6 +1112,7 @@ fn tick_guarded(info: TickInfo) {
         crate::typingsync::reset();
         crate::ridesync::reset();
         crate::carry::reset();
+        crate::gearsync::reset();
         crate::lookat::reset();
         crate::grimesync::reset();
     } else {
@@ -1128,6 +1135,7 @@ fn tick_guarded(info: TickInfo) {
         crate::towsync::step(now);
         crate::ridesync::step(now);
         crate::carry::step(now);
+        crate::gearsync::step(now);
         crate::lookat::step(now);
         crate::grimesync::step(now);
         if app.reload.swap(false, Ordering::AcqRel) {
@@ -1434,6 +1442,16 @@ fn start_inner() {
         .map(|value| value != "0")
         .unwrap_or(true);
     crate::carry::configure(carry_sync);
+    let body_weapons = vimp_client::config::option_value(ini.as_ref(), "body_weapons")
+        .map(|value| value != "0")
+        .unwrap_or(true);
+    let body_points_all = vimp_client::config::option_value(ini.as_ref(), "body_points_all")
+        .map(|value| value != "0")
+        .unwrap_or(true);
+    let point_key = vimp_client::config::option_value(ini.as_ref(), "point_key")
+        .map(|value| vimp_ui::key_by_name(&value))
+        .unwrap_or(i32::from(b'B'));
+    crate::gearsync::configure(body_weapons, body_points_all, point_key);
     let js_enabled = vimp_client::config::option_value(ini.as_ref(), "js")
         .is_some_and(|value| value == "1");
     let cs_list = vimp_client::config::option_value(ini.as_ref(), "cs")
