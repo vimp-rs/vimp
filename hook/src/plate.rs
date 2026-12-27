@@ -552,6 +552,10 @@ pub fn reset() {
     PLATE.with(|p| *p.borrow_mut() = platesync::State::new());
 }
 
+pub(crate) fn after_preset(net: u16, now: u64) {
+    PLATE.with(|p| p.borrow_mut().after_preset(net, now));
+}
+
 pub fn on_server() {
     LIVE.store(true, Ordering::Relaxed);
 }

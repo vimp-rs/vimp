@@ -49,6 +49,8 @@ pub mod spawn;
 #[cfg(windows)]
 pub mod script_worker;
 #[cfg(windows)]
+pub mod tuningsync;
+#[cfg(windows)]
 pub mod vehicleshop;
 #[cfg(windows)]
 pub mod weaponsync;

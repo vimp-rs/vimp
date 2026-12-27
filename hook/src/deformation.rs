@@ -482,8 +482,8 @@ impl Backend for ProdBackend {
         crate::session::app().net_pending.load(Ordering::Relaxed)
     }
 
-    fn tuning_blocked(&mut self, _net: u16, _now: u64) -> bool {
-        false
+    fn tuning_blocked(&mut self, net: u16, now: u64) -> bool {
+        crate::tuningsync::blocked(net, now)
     }
 
     fn visits(&mut self) -> Vec<deformationsync::Visit> {
@@ -646,6 +646,13 @@ pub fn set_deformation(vehicle: EnvEntity, data: &[u8]) -> Option<String> {
     let mut backend = ProdBackend;
     let mut host = SyncHost::new(&mut backend);
     script_env_vehicle::set_deformation(state, &mut host, key, data)
+}
+
+pub(crate) fn invalidate(net: u16, now: u64) {
+    let mut guard = SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = guard.as_mut() {
+        state.invalidate(net, now);
+    }
 }
 
 pub struct SyncHost<'a, B: Backend> {
