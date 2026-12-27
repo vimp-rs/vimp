@@ -1105,6 +1105,7 @@ fn tick_guarded(info: TickInfo) {
         crate::emotesync::reset();
         crate::typingsync::reset();
         crate::ridesync::reset();
+        crate::carry::reset();
         crate::lookat::reset();
         crate::grimesync::reset();
     } else {
@@ -1126,6 +1127,7 @@ fn tick_guarded(info: TickInfo) {
         crate::emotesync::step(now);
         crate::towsync::step(now);
         crate::ridesync::step(now);
+        crate::carry::step(now);
         crate::lookat::step(now);
         crate::grimesync::step(now);
         if app.reload.swap(false, Ordering::AcqRel) {
@@ -1428,6 +1430,10 @@ fn start_inner() {
         .map(|value| value != "0")
         .unwrap_or(true);
     crate::lookat::configure(look_sync);
+    let carry_sync = vimp_client::config::option_value(ini.as_ref(), "carry_sync")
+        .map(|value| value != "0")
+        .unwrap_or(true);
+    crate::carry::configure(carry_sync);
     let js_enabled = vimp_client::config::option_value(ini.as_ref(), "js")
         .is_some_and(|value| value == "1");
     let cs_list = vimp_client::config::option_value(ini.as_ref(), "cs")

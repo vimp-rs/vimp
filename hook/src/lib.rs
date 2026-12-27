@@ -3,6 +3,8 @@ pub mod api;
 pub mod body;
 pub mod client;
 #[cfg(windows)]
+pub mod carry;
+#[cfg(windows)]
 pub mod crimesync;
 #[cfg(windows)]
 pub mod deformation;

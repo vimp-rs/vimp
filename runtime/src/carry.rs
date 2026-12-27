@@ -152,23 +152,24 @@ impl Ours {
 pub struct CarrierStatus {
     pub present: bool,
     pub ready: bool,
-    pub ped: u32,
+    pub ped: u64,
 }
 
 pub trait Host {
     fn carrier(&mut self, carrier: u16) -> CarrierStatus;
-    fn person_of(&mut self, net: u16) -> Option<u32>;
-    fn entity_exists(&mut self, entity: u32) -> bool;
-    fn attached_to(&mut self, a: u32, b: u32) -> bool;
-    fn attach(&mut self, person: u32, to: u32, node: &Node) -> bool;
-    fn detach(&mut self, person: u32);
+    fn person_of(&mut self, net: u16) -> Option<u64>;
+    fn player_ped(&mut self) -> u64;
+    fn entity_exists(&mut self, entity: u64) -> bool;
+    fn attached_to(&mut self, a: u64, b: u64) -> bool;
+    fn attach(&mut self, person: u64, to: u64, node: &Node) -> bool;
+    fn detach(&mut self, person: u64);
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Held {
     pub n: Node,
-    pub person: u32,
-    pub to: u32,
+    pub person: u64,
+    pub to: u64,
     pub attached: bool,
     pub missed: bool,
     pub tried_at: u64,
@@ -248,9 +249,18 @@ impl Theirs {
                 continue;
             }
             let p = host.person_of(h.n.net);
+            let to = cs.ped;
+            if h.attached
+                && p == Some(h.person)
+                && to == h.to
+                && p.is_some_and(|p| host.entity_exists(p))
+            {
+                self.held.insert(carrier, h);
+                continue;
+            }
             let p_opt = match p {
-                Some(p) => p,
-                None => {
+                Some(p) if p != host.player_ped() => p,
+                _ => {
                     if !h.missed {
                         h.missed = true;
                         logs.push(format!(
@@ -263,15 +273,6 @@ impl Theirs {
                     continue;
                 }
             };
-            let to = cs.ped;
-            if h.attached
-                && p_opt == h.person
-                && to == h.to
-                && host.entity_exists(p_opt)
-            {
-                self.held.insert(carrier, h);
-                continue;
-            }
             if h.tried_at != 0 && now.wrapping_sub(h.tried_at) < K_RETRY_MS {
                 self.held.insert(carrier, h);
                 continue;
@@ -311,29 +312,33 @@ mod tests {
 
     #[derive(Default)]
     struct MockHost {
+        me: u64,
         carriers: BTreeMap<u16, CarrierStatus>,
-        persons: BTreeMap<u16, u32>,
-        exist: BTreeSet<u32>,
+        persons: BTreeMap<u16, u64>,
+        exist: BTreeSet<u64>,
         attach_ok: bool,
-        attached: BTreeSet<(u32, u32)>,
-        attaches: Vec<(u32, u32, Node)>,
-        detached: Vec<u32>,
+        attached: BTreeSet<(u64, u64)>,
+        attaches: Vec<(u64, u64, Node)>,
+        detached: Vec<u64>,
     }
 
     impl Host for MockHost {
         fn carrier(&mut self, carrier: u16) -> CarrierStatus {
             self.carriers.get(&carrier).cloned().unwrap_or_default()
         }
-        fn person_of(&mut self, net: u16) -> Option<u32> {
+        fn person_of(&mut self, net: u16) -> Option<u64> {
             self.persons.get(&net).copied()
         }
-        fn entity_exists(&mut self, entity: u32) -> bool {
+        fn player_ped(&mut self) -> u64 {
+            self.me
+        }
+        fn entity_exists(&mut self, entity: u64) -> bool {
             self.exist.contains(&entity)
         }
-        fn attached_to(&mut self, a: u32, b: u32) -> bool {
+        fn attached_to(&mut self, a: u64, b: u64) -> bool {
             self.attached.contains(&(a, b))
         }
-        fn attach(&mut self, person: u32, to: u32, node: &Node) -> bool {
+        fn attach(&mut self, person: u64, to: u64, node: &Node) -> bool {
             self.attaches.push((person, to, *node));
             if self.attach_ok {
                 self.attached.insert((person, to));
@@ -342,7 +347,7 @@ mod tests {
                 false
             }
         }
-        fn detach(&mut self, person: u32) {
+        fn detach(&mut self, person: u64) {
             self.detached.push(person);
             self.attached.retain(|&(p, _)| p != person);
         }
@@ -494,6 +499,30 @@ mod tests {
         host.carriers.remove(&3);
         assert!(t.on_node(3, &write(&n), &mut host).is_none());
         assert!(t.held.is_empty());
+    }
+
+    #[test]
+    fn theirs_step_refuses_own_ped_as_carried_person() {
+        let mut host = MockHost {
+            me: 500,
+            ..MockHost::default()
+        };
+        host.carriers.insert(3, CarrierStatus { present: true, ready: true, ped: 300 });
+        host.exist.insert(300);
+        host.exist.insert(500);
+        host.persons.insert(44, 500);
+        let mut t = Theirs::default();
+        let n = sample_node();
+        t.on_node(3, &write(&n), &mut host);
+        let logs = t.step(1000, &mut host);
+        assert_eq!(logs, vec!["carry: player 3 carries person 44, not seen here"]);
+        let h = t.held.get(&3).unwrap();
+        assert!(h.missed && !h.attached);
+        assert!(host.attaches.is_empty());
+        assert!(t.step(1100, &mut host).is_empty());
+        assert!(host.attaches.is_empty());
+        assert_eq!(t.attach_fails, 0);
+        assert_eq!(t.attaches, 0);
     }
 
     fn h_attach_again(t: &mut Theirs, host: &mut MockHost) {
