@@ -1072,6 +1072,7 @@ fn tick_guarded(info: TickInfo) {
         crate::push_stage::reset();
         crate::crimesync::reset();
         crate::fuelsync::reset();
+        crate::indoorsync::reset();
     } else {
         crate::sign::on_server();
         crate::plate::on_server();
@@ -1085,6 +1086,7 @@ fn tick_guarded(info: TickInfo) {
         crate::push_stage::push_step(now);
         crate::crimesync::step(now);
         crate::fuelsync::step(now);
+        crate::indoorsync::step(now);
         if app.reload.swap(false, Ordering::AcqRel) {
             reload_plugins();
         }

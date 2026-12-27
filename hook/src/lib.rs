@@ -14,6 +14,8 @@ pub mod fiber;
 pub mod frontend;
 #[cfg(windows)]
 pub mod fuelsync;
+#[cfg(windows)]
+pub mod indoorsync;
 pub mod input;
 #[cfg(windows)]
 pub mod lobby_os;
