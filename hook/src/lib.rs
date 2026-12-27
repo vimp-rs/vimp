@@ -1,5 +1,7 @@
 pub mod api;
 #[cfg(windows)]
+pub mod aimsync;
+#[cfg(windows)]
 pub mod body;
 pub mod client;
 #[cfg(windows)]

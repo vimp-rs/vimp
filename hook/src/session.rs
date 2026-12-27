@@ -806,6 +806,7 @@ fn tick_guarded(info: TickInfo) {
     let mut blocked = false;
     let pass_edges;
     let offline;
+    let aim_every;
     {
         let mut client = app.client.lock().unwrap();
         if let Ok(mut q) = app.notices.lock() {
@@ -1074,6 +1075,8 @@ fn tick_guarded(info: TickInfo) {
             crate::logf!("{line}");
         }
         present::feed_logs(&mut client.console, &app.log_cursor);
+        aim_every = vimp_client::syncrates::read(|name| client.link.runtime().convar(name).to_string())
+            .every_ms(vimp_client::syncrates::AIM, 10);
     }
     {
         let base = app.game_base.load(Ordering::Acquire) as u64;
@@ -1113,6 +1116,7 @@ fn tick_guarded(info: TickInfo) {
         crate::ridesync::reset();
         crate::carry::reset();
         crate::gearsync::reset();
+        crate::aimsync::reset();
         crate::lookat::reset();
         crate::grimesync::reset();
     } else {
@@ -1136,6 +1140,8 @@ fn tick_guarded(info: TickInfo) {
         crate::ridesync::step(now);
         crate::carry::step(now);
         crate::gearsync::step(now);
+        crate::aimsync::set_aim_every_ms(aim_every);
+        crate::aimsync::step(now);
         crate::lookat::step(now);
         crate::grimesync::step(now);
         if app.reload.swap(false, Ordering::AcqRel) {
@@ -1438,6 +1444,13 @@ fn start_inner() {
         .map(|value| value != "0")
         .unwrap_or(true);
     crate::lookat::configure(look_sync);
+    let aim_sync = vimp_client::config::option_value(ini.as_ref(), "aim_sync")
+        .map(|value| value != "0")
+        .unwrap_or(true);
+    let aim_extrap_ms = vimp_client::config::option_value(ini.as_ref(), "aim_extrap_ms")
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .unwrap_or(80);
+    crate::aimsync::configure(aim_sync, aim_extrap_ms);
     let carry_sync = vimp_client::config::option_value(ini.as_ref(), "carry_sync")
         .map(|value| value != "0")
         .unwrap_or(true);

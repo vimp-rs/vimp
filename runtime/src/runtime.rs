@@ -733,8 +733,8 @@ impl ClientRuntime {
                 Item::Node { net, node, version, data } => {
                     self.world.apply_node(net, node, version, &data, now);
                 }
-                Item::Event { net, event, .. } => {
-                    self.world.apply_event(net, event, now);
+                Item::Event { net, event, data, .. } => {
+                    self.world.apply_event(net, event, &data, now);
                 }
                 Item::Claim { .. } => {}
             }
@@ -790,8 +790,8 @@ impl ClientRuntime {
             .legacy_mut()
             .map(|legacy| std::mem::take(&mut legacy.events))
             .unwrap_or_default();
-        for (net, _t, event, _data) in events {
-            self.world.apply_event(net, event, now);
+        for (net, _t, event, data) in events {
+            self.world.apply_event(net, event, &data, now);
         }
     }
 

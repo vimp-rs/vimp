@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use vimp_proto::{
-    newer16, read_health, read_vehicle, read_weapon, Pose as GamePose, ENTITY_PLAYER, EVENT_SHOOT,
+    newer16, read_health, read_shot, read_vehicle, Pose as GamePose, ENTITY_PLAYER, EVENT_SHOOT,
     NODE_HEALTH, NODE_IDENTITY, NODE_TYPING, NODE_VEHICLE, NODE_WEAPON,
 };
 use vimp_wire::{Pose as WirePose, SnapshotEntry};
@@ -9,6 +9,10 @@ use crate::playback::PoseTimeline;
 
 pub const MIRROR_ID: u16 = 0xFFFF;
 pub const TYPING_SHOW_MS: u64 = 12_000;
+
+fn read_f32_le(bytes: &[u8]) -> f32 {
+    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
 
 #[derive(Debug)]
 pub struct RemotePlayer {
@@ -28,6 +32,12 @@ pub struct RemotePlayer {
     pub dead: bool,
     pub aiming: bool,
     pub weapon: u64,
+    pub aim_at: [f32; 3],
+    pub aim_at_when: u64,
+    pub aim_prev: [f32; 3],
+    pub aim_prev_when: u64,
+    pub shot_at: [f32; 3],
+    pub shot_at_when: u64,
     pub veh_net: u16,
     pub seat: i8,
     pub last_shot_local_ms: u64,
@@ -54,6 +64,12 @@ impl RemotePlayer {
             dead: false,
             aiming: false,
             weapon: 0,
+            aim_at: [0.0; 3],
+            aim_at_when: 0,
+            aim_prev: [0.0; 3],
+            aim_prev_when: 0,
+            shot_at: [0.0; 3],
+            shot_at_when: 0,
             veh_net: 0,
             seat: 0,
             last_shot_local_ms: 0,
@@ -168,9 +184,30 @@ impl RemoteWorld {
                 }
             }
             NODE_WEAPON => {
-                if let Some((weapon, aiming)) = read_weapon(data) {
+                if data.len() >= 8 {
+                    let weapon = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                    let aiming = data.len() > 8 && (data[8] & 1) != 0;
+                    let continuing = player.aiming && aiming && player.weapon == weapon;
+                    if !continuing {
+                        player.aim_prev_when = 0;
+                    }
+                    if player.weapon != weapon {
+                        player.aim_at_when = 0;
+                    }
                     player.weapon = weapon;
                     player.aiming = aiming;
+                    if aiming && data.len() >= 21 {
+                        if continuing && player.aim_at_when != 0 {
+                            player.aim_prev = player.aim_at;
+                            player.aim_prev_when = player.aim_at_when;
+                        }
+                        player.aim_at = [
+                            read_f32_le(&data[9..13]),
+                            read_f32_le(&data[13..17]),
+                            read_f32_le(&data[17..21]),
+                        ];
+                        player.aim_at_when = now;
+                    }
                 }
             }
             NODE_VEHICLE => {
@@ -186,12 +223,16 @@ impl RemoteWorld {
         true
     }
 
-    pub fn apply_event(&mut self, net: u16, event: u8, now: u64) -> bool {
+    pub fn apply_event(&mut self, net: u16, event: u8, data: &[u8], now: u64) -> bool {
         if event != EVENT_SHOOT {
             return false;
         }
         let Some(player) = self.players.get_mut(&net) else { return false };
         player.last_shot_local_ms = now;
+        if let Some(at) = read_shot(data) {
+            player.shot_at = at;
+            player.shot_at_when = now;
+        }
         player.last_seen_local_ms = now;
         true
     }
@@ -367,14 +408,76 @@ mod tests {
         assert_eq!(at[0].pose.pos[0], 7.0);
     }
 
+    fn weapon_with_aim(weapon: u64, aiming: bool, at: Option<[f32; 3]>) -> Vec<u8> {
+        let mut data = weapon.to_le_bytes().to_vec();
+        data.push(u8::from(aiming));
+        if let Some(at) = at {
+            for value in at {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn weapon_nodes_track_aim_point_previous_and_clear_on_breaks() {
+        let mut world = RemoteWorld::new(1000);
+        world.set_entity(9, 9, ENTITY_PLAYER, 10);
+        assert!(world.apply_node(9, NODE_WEAPON, 1, &weapon_with_aim(0x1234, true, Some([1.0, 2.0, 3.0])), 10));
+        let p = world.get(9).unwrap();
+        assert_eq!((p.weapon, p.aiming), (0x1234, true));
+        assert_eq!(p.aim_at, [1.0, 2.0, 3.0]);
+        assert_eq!((p.aim_at_when, p.aim_prev_when), (10, 0));
+        assert_eq!(p.aim_prev, [0.0; 3]);
+
+        assert!(world.apply_node(9, NODE_WEAPON, 2, &weapon_with_aim(0x1234, true, Some([4.0, 5.0, 6.0])), 90));
+        let p = world.get(9).unwrap();
+        assert_eq!(p.aim_at, [4.0, 5.0, 6.0]);
+        assert_eq!((p.aim_at_when, p.aim_prev_when), (90, 10));
+        assert_eq!(p.aim_prev, [1.0, 2.0, 3.0]);
+
+        assert!(world.apply_node(9, NODE_WEAPON, 3, &weapon_with_aim(0x1234, false, None), 95));
+        let p = world.get(9).unwrap();
+        assert!(!p.aiming);
+        assert_eq!((p.aim_at_when, p.aim_prev_when), (90, 0));
+
+        assert!(world.apply_node(9, NODE_WEAPON, 4, &weapon_with_aim(0x5678, true, Some([7.0, 8.0, 9.0])), 100));
+        let p = world.get(9).unwrap();
+        assert_eq!(p.weapon, 0x5678);
+        assert!(p.aiming);
+        assert_eq!(p.aim_at, [7.0, 8.0, 9.0]);
+        assert_eq!((p.aim_at_when, p.aim_prev_when), (100, 0));
+        assert_eq!(p.aim_prev, [1.0, 2.0, 3.0]);
+
+        assert!(world.apply_node(9, NODE_WEAPON, 5, &weapon_with_aim(0x5678, true, None), 110));
+        let p = world.get(9).unwrap();
+        assert_eq!(p.aim_at, [7.0, 8.0, 9.0]);
+        assert_eq!(p.aim_at_when, 100);
+
+        assert!(world.apply_node(9, NODE_WEAPON, 6, &[1, 2, 3], 120));
+        let p = world.get(9).unwrap();
+        assert_eq!((p.weapon, p.aiming), (0x5678, true));
+    }
+
     #[test]
     fn events_stamp_shots_and_only_for_known_remotes() {
         let mut world = RemoteWorld::new(1000);
-        assert!(!world.apply_event(9, EVENT_SHOOT, 50));
+        assert!(!world.apply_event(9, EVENT_SHOOT, &vimp_proto::shot([1.0, 2.0, 3.0]), 50));
         world.set_entity(9, 9, ENTITY_PLAYER, 10);
-        assert!(!world.apply_event(9, 1, 50));
-        assert_eq!(world.get(9).unwrap().last_shot_local_ms, 0);
-        assert!(world.apply_event(9, EVENT_SHOOT, 50));
-        assert_eq!(world.get(9).unwrap().last_shot_local_ms, 50);
+        assert!(!world.apply_event(9, 1, &vimp_proto::shot([1.0, 2.0, 3.0]), 50));
+        let p = world.get(9).unwrap();
+        assert_eq!(p.last_shot_local_ms, 0);
+        assert_eq!((p.shot_at, p.shot_at_when), ([0.0; 3], 0));
+        assert!(world.apply_event(9, EVENT_SHOOT, &[], 50));
+        let p = world.get(9).unwrap();
+        assert_eq!(p.last_shot_local_ms, 50);
+        assert_eq!((p.shot_at, p.shot_at_when), ([0.0; 3], 0));
+        assert!(world.apply_event(9, EVENT_SHOOT, &vimp_proto::shot([7.0, 8.0, 9.0]), 60));
+        let p = world.get(9).unwrap();
+        assert_eq!(p.last_shot_local_ms, 60);
+        assert_eq!((p.shot_at, p.shot_at_when), ([7.0, 8.0, 9.0], 60));
+        assert!(world.apply_event(9, EVENT_SHOOT, &vimp_proto::shot_group([4.0, 5.0, 6.0], 3), 70));
+        let p = world.get(9).unwrap();
+        assert_eq!((p.shot_at, p.shot_at_when), ([4.0, 5.0, 6.0], 70));
     }
 }
