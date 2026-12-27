@@ -108,6 +108,7 @@ pub struct App {
     pub client: Mutex<ClientShell>,
     pub my_id: AtomicI32,
     pub input_taken: AtomicBool,
+    pub typing: AtomicBool,
     pub script_out: Mutex<Vec<(u8, Vec<u8>)>>,
     pub script_nodes: Mutex<Vec<(u16, u8, u16, Vec<u8>)>>,
     pub script_claims: Mutex<Vec<(u16, u8)>>,
@@ -400,6 +401,7 @@ pub fn app() -> &'static App {
             client: Mutex::new(shell),
             my_id: AtomicI32::new(-1),
             input_taken: AtomicBool::new(false),
+            typing: AtomicBool::new(false),
             script_out: Mutex::new(Vec::new()),
             script_nodes: Mutex::new(Vec::new()),
             script_claims: Mutex::new(Vec::new()),
@@ -956,6 +958,7 @@ fn tick_guarded(info: TickInfo) {
             );
             let outcome = client.step(now, &mut env);
             quit |= outcome.quit;
+            app.typing.store(client.chat.typing, Ordering::Relaxed);
             flush_script_blobs(&mut client);
             flush_script_nodes(&mut client);
             flush_script_claims(&mut client);
@@ -1100,6 +1103,7 @@ fn tick_guarded(info: TickInfo) {
         crate::worldsync::reset();
         crate::towsync::reset();
         crate::emotesync::reset();
+        crate::typingsync::reset();
     } else {
         crate::sign::on_server();
         crate::plate::on_server();
@@ -1115,6 +1119,7 @@ fn tick_guarded(info: TickInfo) {
         crate::fuelsync::step(now);
         crate::indoorsync::step(now);
         crate::worldsync::step(now);
+        crate::typingsync::step(now);
         crate::emotesync::step(now);
         crate::towsync::step(now);
         if app.reload.swap(false, Ordering::AcqRel) {

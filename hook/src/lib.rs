@@ -63,6 +63,8 @@ pub mod towsync;
 #[cfg(windows)]
 pub mod tuningsync;
 #[cfg(windows)]
+pub mod typingsync;
+#[cfg(windows)]
 pub mod vehicleshop;
 #[cfg(windows)]
 pub mod weaponsync;
