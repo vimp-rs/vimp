@@ -146,6 +146,11 @@ mod tests {
 
     static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
     static REMOVE_ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static TESTS: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        TESTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     unsafe extern "system" fn h_ped(ctx: *mut NativeContext) {
         let ctx = &mut *ctx;
@@ -224,6 +229,7 @@ mod tests {
 
     #[test]
     fn create_passes_the_c_layout_block_at_eight_mod_sixteen() {
+        let _serial = serial();
         let (mut inv, mut st) = fresh();
         assert_eq!(create(&mut inv, &mut st, &spec()), 7);
         assert_eq!(st.counters.made, 1);
@@ -242,6 +248,7 @@ mod tests {
 
     #[test]
     fn missing_player_ped_reports_not_ready_and_never_calls_create() {
+        let _serial = serial();
         let (mut inv, mut st) = fresh();
         inv.register(PLAYER_PED_ID, h_ped_zero);
         assert_eq!(create(&mut inv, &mut st, &spec()), -2);
@@ -251,6 +258,7 @@ mod tests {
 
     #[test]
     fn game_refusal_returns_minus_one_and_counts_failure() {
+        let _serial = serial();
         let (mut inv, mut st) = fresh();
         inv.register(K_CREATE, h_create_refused);
         assert_eq!(create(&mut inv, &mut st, &spec()), -1);
@@ -260,6 +268,7 @@ mod tests {
 
     #[test]
     fn faulting_create_native_logs_the_fault_line_and_counts_failure() {
+        let _serial = serial();
         let (mut inv, mut st) = fresh();
         inv.register(K_CREATE, h_create_fault);
         let (_, cursor) = crate::log::since(0);
@@ -279,6 +288,7 @@ mod tests {
 
     #[test]
     fn missing_game_native_is_treated_as_a_fault() {
+        let _serial = serial();
         let mut st = EnvMarkerState::default();
         let mut bare = Invoker::new(None);
         bare.register(PLAYER_PED_ID, h_ped);
@@ -290,6 +300,7 @@ mod tests {
 
     #[test]
     fn remove_forwards_the_id_and_counts_removal() {
+        let _serial = serial();
         let (mut inv, mut st) = fresh();
         assert!(remove(&mut inv, &mut st, 42));
         assert_eq!(*REMOVE_ARGS.lock().unwrap(), vec![42u64]);

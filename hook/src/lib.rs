@@ -12,6 +12,8 @@ pub mod exports;
 pub mod fiber;
 #[cfg(windows)]
 pub mod frontend;
+#[cfg(windows)]
+pub mod fuelsync;
 pub mod input;
 #[cfg(windows)]
 pub mod lobby_os;

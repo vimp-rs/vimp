@@ -647,6 +647,10 @@ static NODE_VERSION: AtomicU32 = AtomicU32::new(0);
 
 pub fn push_node(net: u16, node: u8, data: &[u8]) {
     let version = NODE_VERSION.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u16;
+    push_node_version(net, node, version, data);
+}
+
+pub fn push_node_version(net: u16, node: u8, version: u16, data: &[u8]) {
     if let Ok(mut q) = app().script_nodes.lock() {
         q.push((net, node, version, data.to_vec()));
     }
@@ -1067,6 +1071,7 @@ fn tick_guarded(info: TickInfo) {
         crate::plate::left_server();
         crate::push_stage::reset();
         crate::crimesync::reset();
+        crate::fuelsync::reset();
     } else {
         crate::sign::on_server();
         crate::plate::on_server();
@@ -1079,6 +1084,7 @@ fn tick_guarded(info: TickInfo) {
         crate::script_worker::tick_spawn(now);
         crate::push_stage::push_step(now);
         crate::crimesync::step(now);
+        crate::fuelsync::step(now);
         if app.reload.swap(false, Ordering::AcqRel) {
             reload_plugins();
         }
