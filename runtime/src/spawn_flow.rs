@@ -429,6 +429,7 @@ pub fn ask_spawn(
         first_seen: rm.first_seen,
         vehicle,
         player: rm.kind == ENTITY_PLAYER,
+        player_stamp: rm.player_spawn,
         model,
         pos,
         heading,
@@ -1548,5 +1549,22 @@ mod tests {
         assert!(!try_spawn_vehicle(&mut h3, &cfg, &mut flow3, 4, &mut rm3, 2000));
         assert_eq!(flow3.job.state, 3);
         assert!(h3.room_calls.is_empty());
+    }
+
+    #[test]
+    fn ask_spawn_copies_player_stamp_from_remote() {
+        let mut flow = SpawnFlow::default();
+        let mut rm = ready_rm(10, 0x1234, pose([1.0, 2.0, 3.0], 0.5));
+        rm.kind = ENTITY_PLAYER;
+        rm.player_spawn.begin(7);
+        rm.player_spawn.new_appearance();
+        rm.player_spawn.revived();
+        ask_spawn(&mut flow, 9, &rm, false, 0x1234, [1.0, 2.0, 3.0], 0.5, 2000);
+        assert!(flow.job.player);
+        assert_eq!(flow.job.player_stamp, rm.player_spawn);
+        assert_eq!(flow.job.player_stamp.occurrence, 7);
+        assert_eq!(flow.job.player_stamp.appearance, 1);
+        assert_eq!(flow.job.player_stamp.life, 1);
+        assert_eq!(flow.job.asked, 2000);
     }
 }

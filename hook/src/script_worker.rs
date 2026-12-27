@@ -6,8 +6,9 @@ use std::sync::OnceLock;
 use vimp_client::scripts::env::{Attach, Entity as EnvEntity, LoadedModel};
 use vimp_client::spawn_flow::SpawnRemote;
 use vimp_client::{
-    mapper, pendingguard, player_model, props, propsync, remote_cleanup, script_env_jobs,
-    script_env_lists, script_env_props, script_jobs, script_world, spawn_flow, spawn_worker,
+    client_settings, jitter, mapper, pendingguard, player_model, props, propsync, remote_cleanup,
+    remote_timing, script_env_jobs, script_env_lists, script_env_props, script_jobs, script_world,
+    spawn_flow, spawn_order, spawn_try, spawn_worker, wire,
 };
 
 use crate::api::{Entity, Vector3};
@@ -37,6 +38,10 @@ const SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 const SET_ENTITY_CAN_BE_DAMAGED: u64 = 0x46F1_79E0_F2F9_2ADD;
 const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
+const SET_ENTITY_ALPHA: u64 = 0xE261_8458_F208_96D4;
+const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
+const SET_PED_CAN_RAGDOLL: u64 = 0xA95A_B1D5_4ED7_C88F;
+const SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT: u64 = 0x16F5_45DA_2066_C11A;
 const SET_ENTITY_LOD_DIST: u64 = 0x5837_8840_A04B_F80F;
 const SET_ENTITY_LOAD_COLLISION_FLAG: u64 = 0x12B7_F8D1_6461_1CE5;
 const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
@@ -352,7 +357,16 @@ pub struct WorkerHostState {
     pub ped_guard: i32,
     pub ped_guard_on: bool,
     pub pending_mode: i32,
-    pub remotes: BTreeMap<u16, SpawnRemote>,
+    pub remotes: BTreeMap<u16, spawn_try::TryRemote>,
+    pub try_cfg: spawn_try::TryConfig,
+    pub try_flow: spawn_try::TryFlow,
+    pub car_copies_max: i32,
+    pub lateness: BTreeMap<u16, jitter::Lateness>,
+    pub appearances: BTreeMap<u16, (u16, Vec<u8>)>,
+    pub remote_veh_net: BTreeMap<u16, u16>,
+    pub seen_ms: BTreeMap<u16, u64>,
+    pub stale_since: BTreeMap<u16, u64>,
+    pub player_occurrences: u64,
     pub world: script_world::World,
     pub remote_names: BTreeMap<u16, String>,
     pub my_vehicles: BTreeSet<u64>,
@@ -360,6 +374,7 @@ pub struct WorkerHostState {
 
 impl Default for WorkerHostState {
     fn default() -> Self {
+        let settings = client_settings::Settings::default();
         WorkerHostState {
             worker: spawn_worker::WorkerState::default(),
             propsync: propsync::PropSync::new(),
@@ -371,10 +386,42 @@ impl Default for WorkerHostState {
             ped_guard_on: true,
             pending_mode: 1,
             remotes: BTreeMap::new(),
+            try_cfg: try_config_from_settings(&settings),
+            try_flow: spawn_try::TryFlow::default(),
+            car_copies_max: settings.car_copies_max,
+            lateness: BTreeMap::new(),
+            appearances: BTreeMap::new(),
+            remote_veh_net: BTreeMap::new(),
+            seen_ms: BTreeMap::new(),
+            stale_since: BTreeMap::new(),
+            player_occurrences: 0,
             world: script_world::World::default(),
             remote_names: BTreeMap::new(),
             my_vehicles: BTreeSet::new(),
         }
+    }
+}
+
+pub fn try_config_from_settings(s: &client_settings::Settings) -> spawn_try::TryConfig {
+    let mut params = jitter::Params::default();
+    params.min_ms = s.delay_ms;
+    params.max_ms = s.delay_ms.max(s.delay_max_ms);
+    params.stall_ms = s.delay_stall_ms;
+    params.interval_ms = 33;
+    spawn_try::TryConfig {
+        model: s.model,
+        timing: remote_timing::TimingConfig {
+            mirror_delay_ms: s.mirror_delay_ms,
+            adaptive_delay: s.adaptive_delay,
+            delay_ms: s.delay_ms,
+            ahead_cap: s.ahead_cap,
+            motion_timeline: s.motion_timeline,
+            car_predict_ms: s.car_predict_ms,
+            ped_run_on_ms: s.ped_run_on_ms,
+            straight_turn_deg: s.straight_turn_deg,
+            run_horizon: s.run_horizon,
+        },
+        params,
     }
 }
 
@@ -433,6 +480,13 @@ fn unpack_vec(ret: &[u64; 4]) -> [f32; 3] {
 
 fn heading_of(ret: &[u64; 4]) -> f32 {
     f32::from_bits(ret[0] as u32)
+}
+
+fn near3(at: [f32; 3], pos: [f32; 3]) -> bool {
+    let dx = pos[0] - at[0];
+    let dy = pos[1] - at[1];
+    let dz = pos[2] - at[2];
+    dx * dx + dy * dy + dz * dz < 3.0 * 3.0
 }
 
 fn entity_from_ret(ret: &[u64; 4]) -> Entity {
@@ -522,6 +576,46 @@ impl<'a, B: WorkerBackend> WorkerHost<'a, B> {
 
     fn native_invincible(&mut self, key: u64, on: bool) {
         let _ = self.call_entity(SET_ENTITY_INVINCIBLE, key, &[u64::from(on)]);
+    }
+
+    fn native_set_blocking(&mut self, key: u64, block: bool) {
+        let _ = self.call_entity(SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, key, &[u64::from(block)]);
+    }
+
+    fn native_set_ragdoll(&mut self, key: u64, can: bool) {
+        let _ = self.call_entity(SET_PED_CAN_RAGDOLL, key, &[u64::from(can)]);
+    }
+
+    fn native_set_ragdoll_impact(&mut self, key: u64, can: bool) {
+        let _ = self.call_entity(
+            SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT,
+            key,
+            &[u64::from(can)],
+        );
+    }
+
+    fn native_set_alpha(&mut self, key: u64, alpha: i32, fade: bool) {
+        let _ = self.call_entity(
+            SET_ENTITY_ALPHA,
+            key,
+            &[alpha as u32 as u64, u64::from(fade)],
+        );
+    }
+
+    fn native_is_visible(&mut self, key: u64) -> bool {
+        self.call_entity(IS_ENTITY_VISIBLE, key, &[])
+            .is_some_and(|r| r[0] != 0)
+    }
+
+    fn delete_remote_copy(&mut self, rm: &mut spawn_try::TryRemote) {
+        let mut gone = remote_cleanup::CleanupRemote::default();
+        gone.player_spawn = rm.spawn.player_spawn;
+        gone.kind = rm.spawn.kind;
+        gone.ped = rm.spawn.ped as u32 as i32;
+        gone.spawned = rm.spawn.spawned;
+        remote_cleanup::delete_ped(self, &mut gone);
+        rm.spawn.spawned = gone.spawned;
+        rm.spawn.ped = gone.ped as u32 as u64;
     }
 
     fn native_delete_entity(&mut self, key: u64) {
@@ -749,7 +843,7 @@ impl<B: WorkerBackend> spawn_flow::Host for WorkerHost<'_, B> {
     }
 
     fn remote(&mut self, id: u16) -> Option<SpawnRemote> {
-        unsafe { (*self.state).remotes.get(&id).cloned() }
+        unsafe { (*self.state).remotes.get(&id).map(|rm| rm.spawn.clone()) }
     }
 
     fn has_model(&mut self, model: u64) -> Option<bool> {
@@ -776,7 +870,53 @@ impl<B: WorkerBackend> spawn_flow::Host for WorkerHost<'_, B> {
         }
     }
 
-    fn spot_taken(&mut self, _id: u16, _at: [f32; 3]) -> Option<String> {
+    fn spot_taken(&mut self, id: u16, at: [f32; 3]) -> Option<String> {
+        let me = self.player_ped_key();
+        if me != 0 && near3(at, self.native_coords(me)) {
+            return Some("we stand there".to_string());
+        }
+        let state = self.state;
+        let vehicles: Vec<u64> = unsafe {
+            (*state)
+                .world
+                .my_vehicles
+                .values()
+                .map(|mv| mv.entity)
+                .collect()
+        };
+        for v in vehicles {
+            if self.native_exists_key(v) && near3(at, self.native_coords(v)) {
+                return Some("our own car is there".to_string());
+            }
+        }
+        let entries: Vec<(u16, u8, bool, u64)> = unsafe {
+            (*state)
+                .remotes
+                .iter()
+                .map(|(&net, rm)| (net, rm.spawn.kind, rm.spawn.spawned, rm.spawn.ped))
+                .collect()
+        };
+        for (net, kind, spawned, ped) in entries {
+            if net == id || !spawned || !self.native_exists_key(ped) {
+                continue;
+            }
+            if kind == wire::ENTITY_PLAYER {
+                let veh_net = unsafe { (*state).remote_veh_net.get(&net).copied() }.unwrap_or(0);
+                if veh_net == id {
+                    continue;
+                }
+            }
+            if near3(at, self.native_coords(ped)) {
+                return Some(
+                    if kind == wire::ENTITY_VEHICLE {
+                        "another car is there"
+                    } else {
+                        "a player stands there"
+                    }
+                    .to_string(),
+                );
+            }
+        }
         None
     }
 
@@ -838,23 +978,134 @@ impl<B: WorkerBackend> spawn_flow::Host for WorkerHost<'_, B> {
     }
 
     fn delete_copy(&mut self, gone: &mut remote_cleanup::CleanupRemote) {
-        let key = gone.ped as u32 as u64;
-        if key == 0 || !self.native_exists_key(key) {
-            return;
-        }
-        self.native_set_mission(key);
-        if gone.kind == vimp_client::wire::ENTITY_VEHICLE {
-            self.native_delete_vehicle(key);
-        } else {
-            self.native_delete_ped(key);
-        }
-        if self.native_exists_key(key) {
-            self.native_delete_entity(key);
-        }
+        remote_cleanup::delete_ped(self, gone);
     }
 
     fn log(&mut self, line: String) {
         self.backend.log(&line);
+    }
+}
+
+impl<B: WorkerBackend> remote_cleanup::Host for WorkerHost<'_, B> {
+    fn remove_blip(&mut self, _blip: i32) -> bool {
+        false
+    }
+
+    fn release_phone(&mut self, _ped: i32) {}
+
+    fn set_mission_entity(&mut self, ped: i32) {
+        self.native_set_mission(ped as u32 as u64);
+    }
+
+    fn before_delete_vehicle(&mut self, _ped: i32) {}
+
+    fn delete_vehicle(&mut self, ped: i32) {
+        self.native_delete_vehicle(ped as u32 as u64);
+    }
+
+    fn delete_ped_native(&mut self, ped: i32) {
+        self.native_delete_ped(ped as u32 as u64);
+    }
+
+    fn entity_exists(&mut self, ped: i32) -> bool {
+        self.native_exists_key(ped as u32 as u64)
+    }
+
+    fn delete_entity(&mut self, ped: i32) {
+        self.native_delete_entity(ped as u32 as u64);
+    }
+
+    fn log(&mut self, line: String) {
+        self.backend.log(&line);
+    }
+}
+
+impl<B: WorkerBackend> spawn_try::Host for WorkerHost<'_, B> {
+    fn forget_injured_body(&mut self, _id: u16) {}
+
+    fn set_blocking_of_non_temporary_events(&mut self, ped: u64, block: bool) {
+        self.native_set_blocking(ped, block);
+    }
+
+    fn set_ped_can_ragdoll(&mut self, ped: u64, can: bool) {
+        self.native_set_ragdoll(ped, can);
+    }
+
+    fn set_ped_can_ragdoll_from_player_impact(&mut self, ped: u64, can: bool) {
+        self.native_set_ragdoll_impact(ped, can);
+    }
+
+    fn set_entity_visible(&mut self, ped: u64, visible: bool) {
+        self.native_set_visible(ped, visible);
+    }
+
+    fn set_entity_alpha(&mut self, ped: u64, alpha: i32, fade: bool) {
+        self.native_set_alpha(ped, alpha, fade);
+    }
+
+    fn entity_coords(&mut self, ped: u64) -> [f32; 3] {
+        self.native_coords(ped)
+    }
+
+    fn is_entity_visible(&mut self, ped: u64) -> bool {
+        self.native_is_visible(ped)
+    }
+
+    fn npc_may_make(&mut self, _id: u16, _rm: &spawn_try::TryRemote) -> bool {
+        false
+    }
+
+    fn npc_adopt_ambient(&mut self, _id: u16, _rm: &spawn_try::TryRemote) -> Option<u64> {
+        None
+    }
+
+    fn combat_tame(&mut self, _id: u16, _rm: &spawn_try::TryRemote) {}
+
+    fn npc_apply_react(&mut self, _id: u16, _rm: &spawn_try::TryRemote) {}
+}
+
+impl<B: WorkerBackend> spawn_order::Host for WorkerHost<'_, B> {
+    fn spawn_orphans(&mut self) {
+        let state = self.state;
+        let flow = unsafe { &mut (*state).try_flow.spawn };
+        spawn_flow::spawn_orphans(self, flow);
+    }
+
+    fn entity_coords(&mut self, me: u64) -> [f32; 3] {
+        self.native_coords(me)
+    }
+
+    fn reset_order_budget(&mut self) {}
+
+    fn delay_step(&mut self, id: u16, now: u64) {
+        let state = self.state;
+        let cfg = unsafe { (*state).try_cfg.timing };
+        let params = unsafe { (*state).try_cfg.params };
+        let lateness = unsafe { &mut (*state).lateness };
+        let Some(rm) = (unsafe { (*state).remotes.get_mut(&id) }) else {
+            return;
+        };
+        remote_timing::delay_step(&cfg, &params, &mut rm.spawn.timing, lateness, now);
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        self.backend.now_ms()
+    }
+
+    fn drive(&mut self, _id: u16, _now: u64, _mine: [f32; 3]) {}
+
+    fn car_copies_max(&mut self) -> i32 {
+        unsafe { (*self.state).car_copies_max }
+    }
+
+    fn try_spawn(&mut self, id: u16, now: u64) -> bool {
+        let state = self.state;
+        let cfg = unsafe { (*state).try_cfg };
+        let Some(rm) = (unsafe { (*state).remotes.get_mut(&id) }) else {
+            return false;
+        };
+        let flow = unsafe { &mut (*state).try_flow };
+        spawn_try::try_spawn(self, &cfg, flow, id, rm, now)
     }
 }
 
@@ -1557,26 +1808,364 @@ pub fn tick_post(now: u64) {
     sync.step(&mut host, me, now);
 }
 
-pub fn sync_remote_world(my_id: i32, world: &vimp_client::world::RemoteWorld) {
-    let state = unsafe { &mut *worker().get() };
-    state.world.my_id = my_id;
-    let previous = std::mem::take(&mut state.world.remotes);
-    state.world.net_owner.clear();
-    state.remote_names.clear();
-    for player in world.players() {
-        state.remote_names.insert(player.net, player.name.clone());
-        state.world.net_owner.insert(player.net, player.owner);
-        let ped = previous.get(&player.net).map(|rm| rm.ped).unwrap_or(0);
-        state.world.remotes.insert(
-            player.net,
+pub fn sync_remote_world(
+    my_id: i32,
+    world: &vimp_client::world::RemoteWorld,
+    now: u64,
+) {
+    let state = worker().get();
+    let mut backend = ProdBackend;
+    let mut host = WorkerHost::new(state, &mut backend);
+    sync_remote_world_with(&mut host, my_id, world, now);
+}
+
+pub fn sync_remote_world_with<B: WorkerBackend>(
+    host: &mut WorkerHost<'_, B>,
+    my_id: i32,
+    world: &vimp_client::world::RemoteWorld,
+    now: u64,
+) {
+    let raw = host.state;
+    {
+        let st = unsafe { &mut *raw };
+        st.world.my_id = my_id;
+        st.world.net_owner.clear();
+        st.world.remotes.clear();
+        st.remote_names.clear();
+        st.remote_veh_net.clear();
+        if my_id < 0 {
+            st.remotes.clear();
+            st.appearances.clear();
+            st.seen_ms.clear();
+            st.stale_since.clear();
+            return;
+        }
+    }
+    let players: Vec<(
+        u16,
+        u16,
+        u8,
+        String,
+        u64,
+        u16,
+        Option<(u16, Vec<u8>)>,
+        Vec<(u32, wire::Pose)>,
+    )> = world
+        .players()
+        .map(|player| {
+            let mut samples = Vec::with_capacity(player.timeline.len());
+            for i in 0..player.timeline.len() {
+                if let Some((t, pose)) = player.timeline.nth(i) {
+                    samples.push((
+                        t,
+                        wire::Pose {
+                            pos: pose.pos,
+                            heading: pose.heading,
+                            vel: pose.vel,
+                            flags: pose.flags,
+                            rot: pose.rot,
+                            has_spin: false,
+                            spin: [0.0; 3],
+                        },
+                    ));
+                }
+            }
+            let seen = if player.last_seen_local_ms != 0 {
+                player.last_seen_local_ms
+            } else {
+                now
+            };
+            let appearance = player
+                .nodes
+                .get(&wire::NODE_APPEARANCE)
+                .map(|(version, data)| (*version, data.clone()));
+            (
+                player.net,
+                player.owner,
+                player.kind,
+                player.name.clone(),
+                seen,
+                player.veh_net,
+                appearance,
+                samples,
+            )
+        })
+        .collect();
+    let mut present = BTreeSet::new();
+    for (net, owner, kind, name, seen, veh_net, appearance, samples) in players {
+        present.insert(net);
+        let prev = unsafe { (*raw).remotes.remove(&net) };
+        let is_new = prev.as_ref().is_none_or(|old| old.spawn.left);
+        let mut rm = if is_new {
+            if let Some(mut old) = prev {
+                if old.spawn.spawned {
+                    host.delete_remote_copy(&mut old);
+                }
+            }
+            let mut rm = spawn_try::TryRemote::default();
+            rm.spawn.first_seen = now;
+            rm.spawn.state = spawn_try::TryRemote::label(&name);
+            rm
+        } else {
+            prev.unwrap()
+        };
+        rm.spawn.kind = kind;
+        rm.spawn.owner = owner;
+        rm.spawn.left = false;
+        rm.name = name.clone();
+        rm.spawn.state.name = name.clone();
+        rm.spawn.state.vehicle = kind == wire::ENTITY_VEHICLE;
+        rm.spawn.timing.net = net;
+        rm.spawn.timing.owner = owner;
+        rm.spawn.timing.kind = kind;
+        let prev_seen = unsafe { (*raw).seen_ms.insert(net, seen) };
+        unsafe {
+            (*raw).remote_veh_net.insert(net, veh_net);
+            (*raw).world.net_owner.insert(net, owner);
+        }
+        if kind == wire::ENTITY_PED && rm.name.is_empty() {
+            rm.name = "npc".to_string();
+            rm.spawn.state.name = rm.name.clone();
+        }
+        if is_new {
+            if kind == wire::ENTITY_PLAYER {
+                let occ = unsafe {
+                    let st = &mut *raw;
+                    st.player_occurrences += 1;
+                    st.player_occurrences
+                };
+                rm.spawn.player_spawn.begin(occ);
+            }
+            if kind != wire::ENTITY_PED {
+                host.backend.log(&format!(
+                    "entity {}: kind {}, owner {}",
+                    net, kind, owner
+                ));
+            }
+        }
+        if rm.spawn.stale && prev_seen.is_some_and(|p| seen > p) {
+            let since = unsafe { (*raw).stale_since.remove(&net) }.unwrap_or(now);
+            host.backend.log(&format!(
+                "player {} ({}): news again after {} s: shown again",
+                net,
+                rm.name,
+                now.saturating_sub(since) / 1000
+            ));
+            rm.spawn.stale = false;
+            rm.spawn.timing.samples.clear();
+            rm.spawn.timing.teleports.clear();
+            vimp_client::blend::reset(&mut rm.spawn.blend);
+            rm.spawn.next_spawn_try = now;
+        }
+        if !rm.spawn.stale {
+            let mut last_t = rm.spawn.timing.samples.back().map(|s| s.0);
+            for (t, pose) in samples {
+                if last_t.is_some_and(|lt| wire::tdiff(t, lt) <= 0) {
+                    continue;
+                }
+                rm.spawn.timing.samples.push_back((t, pose));
+                last_t = Some(t);
+            }
+            while rm.spawn.timing.samples.len() > 64 {
+                rm.spawn.timing.samples.pop_front();
+            }
+        }
+        if let Some((version, data)) = appearance {
+            let changed = unsafe {
+                (*raw)
+                    .appearances
+                    .get(&net)
+                    .is_none_or(|(v, d)| *v != version || *d != data)
+            };
+            if changed && data.len() >= 8 {
+                let model = u64::from_le_bytes([
+                    data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+                ]);
+                host.backend.log(&format!(
+                    "entity {} ({}): model 0x{:016X}",
+                    net, rm.name, model
+                ));
+                let (bad, cfg_model) = unsafe {
+                    let st = &*raw;
+                    (st.try_flow.bad_model(model), st.try_cfg.model)
+                };
+                if rm.spawn.spawned
+                    && model != rm.spawn.spawned_model
+                    && !(bad && rm.spawn.spawned_model == cfg_model)
+                {
+                    host.delete_remote_copy(&mut rm);
+                    rm.spawn.next_spawn_try = now;
+                }
+                if rm.spawn.kind == wire::ENTITY_PLAYER
+                    && (!rm.spawn.have_info || model != rm.spawn.model)
+                {
+                    rm.spawn.player_spawn.new_appearance();
+                    rm.spawn.next_spawn_try = now;
+                    rm.spawn.spawn_fails = 0;
+                }
+                rm.spawn.model = model;
+                rm.spawn.have_info = true;
+            }
+            if changed {
+                unsafe {
+                    (*raw).appearances.insert(net, (version, data));
+                }
+            }
+        }
+        let name_keep = rm.name.clone();
+        unsafe {
+            let st = &mut *raw;
+            st.remotes.insert(net, rm);
+            st.remote_names.insert(net, name_keep);
+        }
+    }
+    let gone: Vec<(u16, String)> = unsafe {
+        let st = &mut *raw;
+        let mut out = Vec::new();
+        for (&net, rm) in st.remotes.iter_mut() {
+            if !present.contains(&net) && !rm.spawn.left {
+                rm.spawn.left = true;
+                out.push((net, rm.name.clone()));
+            }
+        }
+        out
+    };
+    for (net, name) in gone {
+        host.backend.log(&format!("entity {} ({}) gone", net, name));
+    }
+    write_back_world_remotes(raw);
+}
+
+fn write_back_world_remotes(raw: *mut WorkerHostState) {
+    let st = unsafe { &mut *raw };
+    st.world.remotes.clear();
+    for (&net, rm) in &st.remotes {
+        st.world.remotes.insert(
+            net,
             script_world::WorldRemote {
-                ped,
-                kind: player.kind,
-                spawned: player.spawned(),
-                left: false,
+                ped: rm.spawn.ped,
+                kind: rm.spawn.kind,
+                spawned: rm.spawn.spawned,
+                left: rm.spawn.left,
             },
         );
     }
+}
+
+pub fn remotes_tick<B: WorkerBackend>(host: &mut WorkerHost<'_, B>, now: u64) {
+    let raw = host.state;
+    let nets: Vec<u16> = unsafe { (*raw).remotes.keys().copied().collect() };
+    let mut remove: Vec<u16> = Vec::new();
+    for net in nets {
+        let info = {
+            let st = unsafe { &*raw };
+            let Some(rm) = st.remotes.get(&net) else {
+                continue;
+            };
+            let last = st.seen_ms.get(&net).copied().unwrap_or(0);
+            let stale_now = net != vimp_client::world::MIRROR_ID
+                && last != 0
+                && now.saturating_sub(last) > 5000;
+            let since = st.stale_since.get(&net).copied().unwrap_or(now);
+            let kill = rm.spawn.left
+                || (rm.spawn.stale && now.saturating_sub(since) > 60000);
+            (
+                rm.name.clone(),
+                rm.spawn.kind,
+                rm.spawn.left,
+                rm.spawn.stale,
+                stale_now,
+                kill,
+            )
+        };
+        let (name, kind, left, stale, stale_now, kill) = info;
+        if left {
+            if let Some(rm) = unsafe { (*raw).remotes.get_mut(&net) } {
+                host.delete_remote_copy(rm);
+            }
+            remove.push(net);
+            continue;
+        }
+        if stale_now && !stale {
+            host.backend.log(&format!(
+                "player {} ({}): no news for 5 s, removed (kept 60 s in case its news comes again)",
+                net, name
+            ));
+            let occ = if kind == wire::ENTITY_PLAYER {
+                unsafe {
+                    let st = &mut *raw;
+                    st.player_occurrences += 1;
+                    Some(st.player_occurrences)
+                }
+            } else {
+                None
+            };
+            if let Some(rm) = unsafe { (*raw).remotes.get_mut(&net) } {
+                host.delete_remote_copy(rm);
+                rm.spawn.stale = true;
+                if let Some(occ) = occ {
+                    rm.spawn.player_spawn.begin(occ);
+                }
+                rm.spawn.timing.samples.clear();
+                rm.spawn.timing.teleports.clear();
+                vimp_client::blend::reset(&mut rm.spawn.blend);
+            }
+            unsafe {
+                (*raw).stale_since.insert(net, now);
+            }
+        } else if kill {
+            if let Some(rm) = unsafe { (*raw).remotes.get_mut(&net) } {
+                host.delete_remote_copy(rm);
+            }
+            remove.push(net);
+        }
+    }
+    for net in remove {
+        unsafe {
+            let st = &mut *raw;
+            st.remotes.remove(&net);
+            st.appearances.remove(&net);
+            st.seen_ms.remove(&net);
+            st.remote_veh_net.remove(&net);
+            st.stale_since.remove(&net);
+            st.remote_names.remove(&net);
+        }
+    }
+    let mut copies: BTreeMap<u16, spawn_order::CopyRemote> = unsafe {
+        (*raw)
+            .remotes
+            .iter()
+            .map(|(&net, rm)| {
+                let samples = rm
+                    .spawn
+                    .timing
+                    .samples
+                    .back()
+                    .map(|s| vec![s.1.pos])
+                    .unwrap_or_default();
+                (
+                    net,
+                    spawn_order::CopyRemote {
+                        kind: rm.spawn.kind,
+                        spawned: rm.spawn.spawned,
+                        stale: rm.spawn.stale,
+                        samples,
+                    },
+                )
+            })
+            .collect()
+    };
+    let me_key = host.player_ped_key();
+    let me = (me_key != 0).then_some(me_key);
+    spawn_order::spawn_ordered_copies(host, &mut copies, me, now);
+    write_back_world_remotes(raw);
+}
+
+pub fn tick_spawn(now: u64) {
+    let state = worker().get();
+    let mut backend = ProdBackend;
+    let mut host = WorkerHost::new(state, &mut backend);
+    remotes_tick(&mut host, now);
 }
 
 pub fn shared_vehicle_net(key: u64) -> Option<u16> {
@@ -1628,6 +2217,8 @@ unsafe extern "C" fn spawn_worker_main() {
         let mut host = WorkerHost::new(state, &mut backend);
         let worker_state = unsafe { &mut (*state).worker };
         spawn_worker::spawn_worker_frame(&mut host, worker_state);
+        let flow = unsafe { &mut (*state).try_flow.spawn };
+        spawn_flow::spawn_job_step(&mut host, flow);
         backend.wait_ms(0);
     }
 }
@@ -2023,6 +2614,11 @@ mod tests {
         resolved: BTreeMap<(u64, u64), u64>,
         spawn_objects: Vec<(u64, [f32; 3])>,
         spawn_result: Option<Entity>,
+        spawn_ped_result: Option<Entity>,
+        spawn_vehicle_result: Option<Entity>,
+        spawn_ped_calls: Vec<(u64, [f32; 3], f32)>,
+        spawn_vehicle_calls: Vec<(u64, [f32; 3], f32)>,
+        entity_coords: BTreeMap<(u64, u64), [f32; 3]>,
         missing: BTreeSet<u64>,
     }
 
@@ -2041,6 +2637,11 @@ mod tests {
                 resolved: BTreeMap::new(),
                 spawn_objects: Vec::new(),
                 spawn_result: None,
+                spawn_ped_result: None,
+                spawn_vehicle_result: None,
+                spawn_ped_calls: Vec::new(),
+                spawn_vehicle_calls: Vec::new(),
+                entity_coords: BTreeMap::new(),
                 missing: BTreeSet::new(),
             }
         }
@@ -2086,6 +2687,12 @@ mod tests {
             if self.missing.contains(&id) {
                 return None;
             }
+            if id == GET_ENTITY_COORDS && args.len() >= 2 {
+                if let Some(p) = self.entity_coords.get(&(args[0], args[1])) {
+                    let xy = (p[0].to_bits() as u64) | ((p[1].to_bits() as u64) << 32);
+                    return Some([xy, p[2].to_bits() as u64, 0, 0]);
+                }
+            }
             Some(self.rets.get(&id).copied().unwrap_or([0; 4]))
         }
 
@@ -2110,12 +2717,14 @@ mod tests {
             self.spawn_result
         }
 
-        fn spawn_ped(&mut self, _model: u64, _pos: [f32; 3], _heading: f32) -> Option<Entity> {
-            None
+        fn spawn_ped(&mut self, model: u64, pos: [f32; 3], heading: f32) -> Option<Entity> {
+            self.spawn_ped_calls.push((model, pos, heading));
+            self.spawn_ped_result
         }
 
-        fn spawn_vehicle(&mut self, _model: u64, _pos: [f32; 3], _heading: f32) -> Option<Entity> {
-            None
+        fn spawn_vehicle(&mut self, model: u64, pos: [f32; 3], heading: f32) -> Option<Entity> {
+            self.spawn_vehicle_calls.push((model, pos, heading));
+            self.spawn_vehicle_result
         }
 
         fn log(&mut self, line: &str) {
@@ -2400,7 +3009,7 @@ mod tests {
         let mut world = vimp_client::world::RemoteWorld::new(5000);
         world.set_entity(9, 9, vimp_client::wire::ENTITY_PLAYER, 10);
         world.apply_node(9, vimp_client::wire::NODE_IDENTITY, 1, b"Ben", 11);
-        sync_remote_world(42, &world);
+        sync_remote_world(42, &world, 1000);
         let state = unsafe { &mut *worker().get() };
         assert_eq!(state.world.my_id, 42);
         assert_eq!(state.world.remotes.len(), 1);
@@ -2429,7 +3038,7 @@ mod tests {
                 ped: EnvEntity::default(),
             }]
         );
-        sync_remote_world(-1, &vimp_client::world::RemoteWorld::new(5000));
+        sync_remote_world(-1, &vimp_client::world::RemoteWorld::new(5000), 2000);
         assert!(state.world.remotes.is_empty());
         assert!(state.world.net_owner.is_empty());
         assert_eq!(state.world.my_id, -1);
@@ -2442,5 +3051,562 @@ mod tests {
         let spawn: ScriptMain = spawn_worker_main_entry();
         let map: ScriptMain = map_worker_main_entry();
         assert_ne!(spawn as usize, map as usize);
+    }
+
+    fn spawnable_remote(
+        kind: u8,
+        owner: u16,
+        name: &str,
+        model: u64,
+        pos: [f32; 3],
+    ) -> spawn_try::TryRemote {
+        let mut rm = spawn_try::TryRemote::default();
+        rm.name = name.to_string();
+        rm.spawn.kind = kind;
+        rm.spawn.owner = owner;
+        rm.spawn.first_seen = 10;
+        rm.spawn.have_info = true;
+        rm.spawn.model = model;
+        rm.spawn.state = spawn_try::TryRemote::label(name);
+        rm.spawn.state.vehicle = kind == wire::ENTITY_VEHICLE;
+        rm.spawn.timing.net = owner;
+        rm.spawn.timing.owner = owner;
+        rm.spawn.timing.kind = kind;
+        rm.spawn.timing.samples.push_back((
+            100,
+            wire::Pose {
+                pos,
+                heading: 0.0,
+                vel: [0.0; 3],
+                flags: 0,
+                rot: [0.0; 2],
+                has_spin: false,
+                spin: [0.0; 3],
+            },
+        ));
+        if kind == wire::ENTITY_PLAYER {
+            rm.spawn.player_spawn.begin(1);
+            rm.spawn.player_spawn.new_appearance();
+        }
+        rm
+    }
+
+    fn pose(pos: [f32; 3], heading: f32) -> vimp_proto::Pose {
+        vimp_proto::Pose {
+            pos,
+            heading,
+            vel: [0.0; 3],
+            flags: 0,
+            rot: [0.0; 2],
+            spin: None,
+        }
+    }
+
+    #[test]
+    fn try_config_from_settings_matches_defaults() {
+        let settings = vimp_client::client_settings::Settings::default();
+        let cfg = try_config_from_settings(&settings);
+        assert_eq!(cfg.model, vimp_client::client_settings::K_DEFAULT_MODEL);
+        assert_eq!(cfg.timing.mirror_delay_ms, 1500);
+        assert!(cfg.timing.adaptive_delay);
+        assert_eq!(cfg.timing.delay_ms, 70);
+        assert!(cfg.timing.ahead_cap);
+        assert!(cfg.timing.motion_timeline);
+        assert_eq!(cfg.timing.car_predict_ms, 300);
+        assert_eq!(cfg.timing.ped_run_on_ms, 150);
+        assert_eq!(cfg.timing.straight_turn_deg, 8.0);
+        assert!(cfg.timing.run_horizon);
+        let d = jitter::Params::default();
+        assert_eq!(cfg.params.min_ms, 70);
+        assert_eq!(cfg.params.max_ms, 400);
+        assert_eq!(cfg.params.stall_ms, 150);
+        assert_eq!(cfg.params.interval_ms, 33);
+        assert_eq!(cfg.params.margin_ms, d.margin_ms);
+        assert_eq!(cfg.params.pct, d.pct);
+        assert_eq!(cfg.params.window, d.window);
+        assert_eq!(cfg.params.rise_rate, d.rise_rate);
+        assert_eq!(cfg.params.fall_rate, d.fall_rate);
+    }
+
+    #[test]
+    fn sync_remote_world_builds_try_remotes_and_appearance_state() {
+        let mut state = WorkerHostState::default();
+        let mut backend = Mock::new();
+        let mut world = vimp_client::world::RemoteWorld::new(5000);
+        world.set_entity(9, 9, wire::ENTITY_PLAYER, 100);
+        world.apply_node(9, wire::NODE_IDENTITY, 1, b"Ben", 100);
+        world.apply_node(9, wire::NODE_APPEARANCE, 1, &0x1234u64.to_le_bytes(), 100);
+        assert!(world.apply_legacy_pose(9, 100, pose([1.0, 2.0, 3.0], 0.5), 200));
+        assert!(world.apply_legacy_pose(9, 133, pose([4.0, 5.0, 6.0], 0.75), 233));
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            sync_remote_world_with(&mut host, 42, &world, 1000);
+        }
+        assert_eq!(
+            backend.logs,
+            vec![
+                "entity 9: kind 1, owner 9".to_string(),
+                "entity 9 (Ben): model 0x0000000000001234".to_string()
+            ]
+        );
+        let rm = state.remotes.get(&9).unwrap();
+        assert_eq!(rm.name, "Ben");
+        assert_eq!(rm.spawn.first_seen, 1000);
+        assert_eq!((rm.spawn.kind, rm.spawn.owner), (wire::ENTITY_PLAYER, 9));
+        assert!(rm.spawn.have_info);
+        assert_eq!(rm.spawn.model, 0x1234);
+        assert_eq!(rm.spawn.spawned_model, 0);
+        assert_eq!(rm.spawn.player_spawn.occurrence, 1);
+        assert_eq!(rm.spawn.player_spawn.appearance, 1);
+        assert_eq!(rm.spawn.timing.samples.len(), 2);
+        assert_eq!(rm.spawn.timing.samples[0].1.pos, [1.0, 2.0, 3.0]);
+        assert_eq!(rm.spawn.timing.samples[1].1.pos, [4.0, 5.0, 6.0]);
+        assert_eq!(state.remote_names.get(&9).map(String::as_str), Some("Ben"));
+        assert_eq!(state.world.net_owner.get(&9).copied(), Some(9));
+        assert_eq!(state.world.remotes.get(&9).unwrap().kind, wire::ENTITY_PLAYER);
+        assert!(!state.world.remotes.get(&9).unwrap().spawned);
+
+        backend.logs.clear();
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            sync_remote_world_with(&mut host, 42, &world, 1500);
+        }
+        assert!(backend.logs.is_empty());
+        assert_eq!(state.remotes.get(&9).unwrap().spawn.timing.samples.len(), 2);
+
+        world.apply_node(9, wire::NODE_APPEARANCE, 2, &0x5678u64.to_le_bytes(), 1600);
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            sync_remote_world_with(&mut host, 42, &world, 1600);
+        }
+        assert_eq!(
+            backend.logs,
+            vec!["entity 9 (Ben): model 0x0000000000005678".to_string()]
+        );
+        let rm = state.remotes.get(&9).unwrap();
+        assert_eq!(rm.spawn.model, 0x5678);
+        assert_eq!(rm.spawn.player_spawn.appearance, 2);
+        assert_eq!(rm.spawn.next_spawn_try, 1600);
+
+        backend.logs.clear();
+        let empty = vimp_client::world::RemoteWorld::new(5000);
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            sync_remote_world_with(&mut host, 42, &empty, 2000);
+            sync_remote_world_with(&mut host, 42, &empty, 2500);
+        }
+        assert_eq!(
+            backend.logs,
+            vec!["entity 9 (Ben) gone".to_string()]
+        );
+        assert!(state.remotes.get(&9).unwrap().spawn.left);
+        assert!(state.world.remotes.get(&9).unwrap().left);
+
+        backend.logs.clear();
+        let mut back = vimp_client::world::RemoteWorld::new(5000);
+        back.set_entity(9, 9, wire::ENTITY_PLAYER, 2600);
+        back.apply_node(9, wire::NODE_IDENTITY, 1, b"Ben", 2600);
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            sync_remote_world_with(&mut host, 42, &back, 2600);
+        }
+        assert_eq!(
+            backend.logs,
+            vec!["entity 9: kind 1, owner 9".to_string()]
+        );
+        let rm = state.remotes.get(&9).unwrap();
+        assert_eq!(rm.name, "Ben");
+        assert!(!rm.spawn.left);
+        assert!(!rm.spawn.spawned);
+        assert_eq!(rm.spawn.first_seen, 2600);
+        assert_eq!(rm.spawn.model, 0);
+        assert!(!rm.spawn.have_info);
+        assert_eq!(rm.spawn.player_spawn.occurrence, 2);
+        assert_eq!(rm.spawn.player_spawn.appearance, 0);
+        assert_eq!(rm.spawn.timing.samples.len(), 0);
+    }
+
+    #[test]
+    fn sync_remote_world_replaces_spawned_copy_on_model_change() {
+        let mut state = WorkerHostState::default();
+        let mut backend = Mock::new();
+        backend.ret(DOES_ENTITY_EXIST, [1, 0, 0, 0]);
+        let ped_key = state.intern.key(Entity { a: 0x11, b: 0x22 });
+        let mut rm = spawn_try::TryRemote::default();
+        rm.name = "Bob".to_string();
+        rm.spawn.kind = wire::ENTITY_PLAYER;
+        rm.spawn.owner = 9;
+        rm.spawn.first_seen = 100;
+        rm.spawn.spawned = true;
+        rm.spawn.ped = ped_key;
+        rm.spawn.model = 0x55;
+        rm.spawn.spawned_model = 0x55;
+        rm.spawn.have_info = true;
+        rm.spawn.spawn_fails = 3;
+        rm.spawn.state = spawn_try::TryRemote::label("Bob");
+        rm.spawn.player_spawn.begin(1);
+        rm.spawn.player_spawn.new_appearance();
+        rm.spawn.player_spawn.new_appearance();
+        state.remotes.insert(9, rm);
+        state.player_occurrences = 1;
+        let mut world = vimp_client::world::RemoteWorld::new(5000);
+        world.set_entity(9, 9, wire::ENTITY_PLAYER, 2000);
+        world.apply_node(9, wire::NODE_IDENTITY, 1, b"Bob", 2000);
+        world.apply_node(9, wire::NODE_APPEARANCE, 1, &0x7777u64.to_le_bytes(), 2000);
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            sync_remote_world_with(&mut host, 42, &world, 3000);
+        }
+        assert_eq!(
+            backend.logs,
+            vec![
+                "entity 9 (Bob): model 0x0000000000007777".to_string(),
+                "player copy: disappearance not confirmed (scope=1)".to_string()
+            ]
+        );
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == SET_ENTITY_AS_MISSION_ENTITY && args.as_slice() == [0x11, 0x22, 1, 1]));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == DELETE_PED && args.as_slice() == [0x11, 0x22]));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == DELETE_ENTITY && args.as_slice() == [0x11, 0x22]));
+        let rm = state.remotes.get(&9).unwrap();
+        assert!(!rm.spawn.spawned);
+        assert_eq!(rm.spawn.ped, 0);
+        assert_eq!(rm.spawn.spawned_model, 0x55);
+        assert_eq!(rm.spawn.model, 0x7777);
+        assert_eq!(rm.spawn.player_spawn.appearance, 3);
+        assert_eq!(rm.spawn.spawn_fails, 0);
+        assert_eq!(rm.spawn.next_spawn_try, 3000);
+        let wr = state.world.remotes.get(&9).unwrap();
+        assert!(!wr.spawned);
+        assert_eq!(wr.ped, 0);
+    }
+
+    #[test]
+    fn remotes_tick_spawns_nearest_copy_and_writes_back_world() {
+        let mut state = WorkerHostState::default();
+        let mut backend = Mock::new();
+        backend.now = 5000;
+        backend.ret(PLAYER_PED_ID, [0xAA, 0xBB, 0, 0]);
+        backend.entity_coords.insert((0xAA, 0xBB), [0.0, 0.0, 0.0]);
+        backend.entity_coords.insert((0x111, 0x222), [1.0, 0.0, 0.0]);
+        backend.ret(HAS_MODEL_LOADED, [1, 0, 0, 0]);
+        backend.ret(REQUEST_MODEL, [1, 0, 0, 0]);
+        backend.ret(IS_ENTITY_VISIBLE, [1, 0, 0, 0]);
+        backend.ret(DOES_ENTITY_EXIST, [1, 0, 0, 0]);
+        backend.spawn_ped_result = Some(Entity { a: 0x111, b: 0x222 });
+        state.remotes.insert(
+            7,
+            spawnable_remote(wire::ENTITY_PLAYER, 7, "Far", 0x55, [100.0, 0.0, 0.0]),
+        );
+        state.remotes.insert(
+            8,
+            spawnable_remote(wire::ENTITY_PLAYER, 8, "Near", 0x55, [1.0, 0.0, 0.0]),
+        );
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            remotes_tick(&mut host, 5000);
+        }
+        assert_eq!(state.remotes.get(&8).unwrap().spawn.state.state, "creating");
+        assert_eq!(state.remotes.get(&7).unwrap().spawn.state.state, "");
+        assert_eq!(state.try_flow.spawn.job.state, 1);
+        assert_eq!(state.try_flow.spawn.job.id, 8);
+        assert!(backend.spawn_ped_calls.is_empty());
+        assert!(backend
+            .logs
+            .iter()
+            .any(|l| l == "entity 8 (Near):  -> creating"));
+
+        backend.logs.clear();
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            spawn_flow::spawn_job_step(&mut host, &mut state.try_flow.spawn);
+        }
+        assert_eq!(state.try_flow.spawn.job.state, 3);
+        assert_eq!(backend.spawn_ped_calls.len(), 1);
+        assert_eq!(backend.spawn_ped_calls[0].0, 0x55);
+        assert_eq!(backend.spawn_ped_calls[0].1, [1.0, 0.0, 0.0]);
+        assert_eq!(backend.spawn_ped_calls[0].2, 0.0);
+        assert_eq!(state.intern.entity(state.try_flow.spawn.job.out), Entity { a: 0x111, b: 0x222 });
+
+        backend.logs.clear();
+        backend.calls.clear();
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            remotes_tick(&mut host, 5100);
+        }
+        let key = state.remotes.get(&8).unwrap().spawn.ped;
+        assert_ne!(key, 0);
+        assert_eq!(state.intern.entity(key), Entity { a: 0x111, b: 0x222 });
+        {
+            let rm = state.remotes.get(&8).unwrap();
+            assert!(rm.spawn.spawned);
+            assert_eq!(rm.spawn.spawned_model, 0x55);
+            assert_eq!(rm.spawn.model, 0x55);
+            assert_eq!(rm.spawn.state.state, "made");
+            assert_eq!(rm.spawn.state.name, "Near");
+        }
+        assert_eq!(state.remotes.get(&7).unwrap().spawn.state.state, "");
+        assert!(!state.remotes.get(&7).unwrap().spawn.spawned);
+        assert_eq!(
+            state.world.remotes.get(&8).unwrap(),
+            &script_world::WorldRemote {
+                ped: key,
+                kind: wire::ENTITY_PLAYER,
+                spawned: true,
+                left: false,
+            }
+        );
+        assert!(backend.logs.iter().any(|l| l == "entity 8 (Near): creating -> made"));
+        assert!(backend.logs.iter().any(|l| l == "player 8: accepted spawn (scope=1 appearance=1 life=0)"));
+        assert!(backend.logs.iter().any(|l| {
+            l == "player 8 (Near): ped 0x0000000000000055 created in 0 ms at 1.0 0.0 0.0 (asked 1.0 0.0 0.0), visible 1"
+        }));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == SET_ENTITY_AS_MISSION_ENTITY && args.as_slice() == [0x111, 0x222, 1, 1]));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == SET_ENTITY_INVINCIBLE && args.as_slice() == [0x111, 0x222, 1]));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == SET_BLOCKING_OF_NON_TEMPORARY_EVENTS && args.as_slice() == [0x111, 0x222, 1]));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == SET_PED_CAN_RAGDOLL && args.as_slice() == [0x111, 0x222, 0]));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT && args.as_slice() == [0x111, 0x222, 0]));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == SET_ENTITY_VISIBLE && args.as_slice() == [0x111, 0x222, 1]));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == SET_ENTITY_ALPHA && args.as_slice() == [0x111, 0x222, 255, 0]));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == IS_ENTITY_VISIBLE && args.as_slice() == [0x111, 0x222]));
+    }
+
+    #[test]
+    fn spawn_order_skips_vehicles_at_car_copies_max() {
+        let mut state = WorkerHostState::default();
+        state.car_copies_max = 1;
+        let mut backend = Mock::new();
+        backend.ret(PLAYER_PED_ID, [0xAA, 0xBB, 0, 0]);
+        backend.entity_coords.insert((0xAA, 0xBB), [0.0, 0.0, 0.0]);
+        let ped_key = state.intern.key(Entity { a: 0x31, b: 0x32 });
+        let mut kept = spawnable_remote(wire::ENTITY_VEHICLE, 3, "Kept", 0x33, [5.0, 0.0, 0.0]);
+        kept.spawn.spawned = true;
+        kept.spawn.ped = ped_key;
+        kept.spawn.spawned_model = 0x33;
+        state.remotes.insert(3, kept);
+        state.remotes.insert(
+            4,
+            spawnable_remote(wire::ENTITY_VEHICLE, 4, "Pending", 0x44, [2.0, 0.0, 0.0]),
+        );
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            remotes_tick(&mut host, 5000);
+        }
+        assert_eq!(state.remotes.get(&4).unwrap().spawn.state.state, "");
+        assert!(!state.remotes.get(&4).unwrap().spawn.spawned);
+        assert!(state.remotes.get(&3).unwrap().spawn.spawned);
+        assert!(backend.spawn_vehicle_calls.is_empty());
+        assert!(backend.spawn_ped_calls.is_empty());
+        assert!(backend.logs.is_empty());
+    }
+
+    #[test]
+    fn remotes_tick_spawns_vehicle_via_spawn_vehicle_backend() {
+        let mut state = WorkerHostState::default();
+        state.pending_mode = 0;
+        state.car_copies_max = 1;
+        let mut backend = Mock::new();
+        backend.now = 5000;
+        backend.ret(PLAYER_PED_ID, [0xAA, 0xBB, 0, 0]);
+        backend.entity_coords.insert((0xAA, 0xBB), [100.0, 0.0, 0.0]);
+        backend.entity_coords.insert((0x51, 0x52), [2.0, 0.0, 0.0]);
+        backend.ret(HAS_MODEL_LOADED, [1, 0, 0, 0]);
+        backend.ret(REQUEST_MODEL, [1, 0, 0, 0]);
+        backend.ret(DOES_ENTITY_EXIST, [1, 0, 0, 0]);
+        backend.spawn_vehicle_result = Some(Entity { a: 0x51, b: 0x52 });
+        state.remotes.insert(
+            4,
+            spawnable_remote(wire::ENTITY_VEHICLE, 4, "Pending", 0x44, [2.0, 0.0, 0.0]),
+        );
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            remotes_tick(&mut host, 5000);
+        }
+        {
+            let rm = state.remotes.get(&4).unwrap();
+            assert_eq!(rm.spawn.state.state, "creating (try 1)");
+            assert_eq!(rm.spawn.spawn_tries, 1);
+        }
+        assert_eq!(state.try_flow.spawn.job.state, 1);
+        assert!(state.try_flow.spawn.job.vehicle);
+        assert_eq!(state.try_flow.spawn.job.model, 0x44);
+        assert_eq!(state.try_flow.spawn.job.pos, [2.0, 0.0, 0.0]);
+        assert!(backend
+            .logs
+            .iter()
+            .any(|l| l == "entity 4 (car):  -> creating (try 1)"));
+
+        backend.logs.clear();
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            spawn_flow::spawn_job_step(&mut host, &mut state.try_flow.spawn);
+        }
+        assert_eq!(state.try_flow.spawn.job.state, 3);
+        assert_eq!(
+            backend.spawn_vehicle_calls,
+            vec![(0x44, [2.0, 0.0, 0.0], 0.0)]
+        );
+
+        backend.logs.clear();
+        backend.calls.clear();
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            remotes_tick(&mut host, 5100);
+        }
+        let key = state.remotes.get(&4).unwrap().spawn.ped;
+        assert_ne!(key, 0);
+        assert_eq!(state.intern.entity(key), Entity { a: 0x51, b: 0x52 });
+        {
+            let rm = state.remotes.get(&4).unwrap();
+            assert!(rm.spawn.spawned);
+            assert_eq!(rm.spawn.spawned_model, 0x44);
+            assert_eq!(rm.spawn.state.state, "made");
+            assert_eq!(rm.spawn.state.name, "Pending");
+            assert_eq!(rm.spawn.spawn_fails, 0);
+        }
+        assert!(state.world.remotes.get(&4).unwrap().spawned);
+        assert_eq!(
+            state.world.remotes.get(&4).unwrap().ped,
+            key
+        );
+        assert!(backend
+            .logs
+            .iter()
+            .any(|l| l == "entity 4 (car): creating (try 1) -> made"));
+        assert!(backend
+            .logs
+            .iter()
+            .any(|l| l == "vehicle 4 (owner 4): 0x0000000000000044 created in 0 ms"));
+        assert!(backend.logs.iter().any(|l| l == "vehicle 4: doors lock status 0 -> 0 (1: unlocked)"));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == SET_ENTITY_AS_MISSION_ENTITY && args.as_slice() == [0x51, 0x52, 1, 1]));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == SET_ENTITY_INVINCIBLE && args.as_slice() == [0x51, 0x52, 1]));
+        assert!(backend
+            .calls
+            .iter()
+            .any(|(id, args)| *id == SET_VEHICLE_ENGINE_ON && args.as_slice() == [0x51, 0x52, 1, 1, 0]));
+    }
+
+    #[test]
+    fn spawn_try_host_gates_ped_copies_until_npcsync() {
+        let mut state = WorkerHostState::default();
+        let mut backend = Mock::new();
+        backend.ret(PLAYER_PED_ID, [0xAA, 0xBB, 0, 0]);
+        backend.entity_coords.insert((0xAA, 0xBB), [0.0, 0.0, 0.0]);
+        backend.ret(HAS_MODEL_LOADED, [1, 0, 0, 0]);
+        backend.ret(DOES_ENTITY_EXIST, [1, 0, 0, 0]);
+        state.remotes.insert(
+            5,
+            spawnable_remote(wire::ENTITY_PED, 5, "Npc", 0x66, [1.0, 0.0, 0.0]),
+        );
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            remotes_tick(&mut host, 5000);
+            let rm = state.remotes.get(&5).unwrap().clone();
+            assert!(!spawn_try::Host::npc_may_make(&mut host, 5, &rm));
+            assert_eq!(spawn_try::Host::npc_adopt_ambient(&mut host, 5, &rm), None);
+        }
+        assert_eq!(state.remotes.get(&5).unwrap().spawn.state.state, "");
+        assert!(!state.remotes.get(&5).unwrap().spawn.spawned);
+        assert_eq!(state.try_flow.spawn.job.state, 0);
+        assert!(backend.spawn_ped_calls.is_empty());
+        assert!(backend.logs.is_empty());
+    }
+
+    #[test]
+    fn spot_taken_reports_player_own_car_and_remote_copy() {
+        let mut state = WorkerHostState::default();
+        let mut backend = Mock::new();
+        backend.ret(PLAYER_PED_ID, [0xA, 0xB, 0, 0]);
+        backend.entity_coords.insert((0xA, 0xB), [0.0, 0.0, 0.0]);
+        backend.ret(DOES_ENTITY_EXIST, [1, 0, 0, 0]);
+        let mv = state.intern.key(Entity { a: 0x20, b: 0x21 });
+        state.world.my_vehicles.insert(
+            50,
+            script_world::NetEntity {
+                entity: mv,
+                net: 50,
+            },
+        );
+        backend.entity_coords.insert((0x20, 0x21), [10.0, 0.0, 0.0]);
+        let ped = state.intern.key(Entity { a: 0x30, b: 0x31 });
+        let mut rm = spawn_try::TryRemote::default();
+        rm.name = "Car".to_string();
+        rm.spawn.kind = wire::ENTITY_VEHICLE;
+        rm.spawn.spawned = true;
+        rm.spawn.ped = ped;
+        state.remotes.insert(9, rm);
+        backend.entity_coords.insert((0x30, 0x31), [20.0, 0.0, 0.0]);
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            assert_eq!(
+                host.spot_taken(99, [2.0, 0.0, 0.0]).as_deref(),
+                Some("we stand there")
+            );
+            assert_eq!(
+                host.spot_taken(99, [10.5, 0.0, 0.0]).as_deref(),
+                Some("our own car is there")
+            );
+            assert_eq!(
+                host.spot_taken(99, [20.5, 0.0, 0.0]).as_deref(),
+                Some("another car is there")
+            );
+            assert_eq!(host.spot_taken(9, [20.5, 0.0, 0.0]), None);
+            assert_eq!(host.spot_taken(99, [50.0, 0.0, 0.0]), None);
+        }
+        let pkey = state.intern.key(Entity { a: 0x40, b: 0x41 });
+        let mut prm = spawn_try::TryRemote::default();
+        prm.name = "Pat".to_string();
+        prm.spawn.kind = wire::ENTITY_PLAYER;
+        prm.spawn.spawned = true;
+        prm.spawn.ped = pkey;
+        state.remotes.insert(10, prm);
+        state.remote_veh_net.insert(10, 77);
+        backend.entity_coords.insert((0x40, 0x41), [30.0, 0.0, 0.0]);
+        {
+            let mut host = WorkerHost::new(&mut state, &mut backend);
+            assert_eq!(host.spot_taken(77, [30.5, 0.0, 0.0]), None);
+            assert_eq!(
+                host.spot_taken(78, [30.5, 0.0, 0.0]).as_deref(),
+                Some("a player stands there")
+            );
+        }
     }
 }

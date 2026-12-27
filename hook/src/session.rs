@@ -641,13 +641,13 @@ fn flush_script_blobs(client: &mut ClientShell) {
     }
 }
 
-fn sync_script_cache(app: &App, client: &ClientShell) {
+fn sync_script_cache(app: &App, client: &ClientShell, now: u64) {
     let runtime = client.link.runtime();
     app.net_pending
         .store(runtime.net().reliable_pending(), Ordering::Relaxed);
     let id = runtime.player_id().map(i32::from).unwrap_or(-1);
     app.my_id.store(id, Ordering::Relaxed);
-    crate::script_worker::sync_remote_world(id, runtime.world());
+    crate::script_worker::sync_remote_world(id, runtime.world(), now);
     let endpoint = if id >= 0 {
         client.link.peer().map(|peer| peer.to_string()).unwrap_or_default()
     } else {
@@ -895,7 +895,7 @@ fn tick_guarded(info: TickInfo) {
                     &remotes,
                 );
             }
-            sync_script_cache(app, &client);
+            sync_script_cache(app, &client, now);
             app.input_taken.store(
                 client.chat.typing
                     || client.console.is_open()
@@ -906,7 +906,7 @@ fn tick_guarded(info: TickInfo) {
             let outcome = client.step(now, &mut env);
             quit |= outcome.quit;
             flush_script_blobs(&mut client);
-            sync_script_cache(app, &client);
+            sync_script_cache(app, &client, now);
             sync_script_voice(app, &client, now);
             if let Ok(mut profiler) = app.profiler.lock() {
                 for line in profiler.tick() {
@@ -1047,6 +1047,7 @@ fn tick_guarded(info: TickInfo) {
         crate::script_worker::tick_pre(now);
         app.scripts.run_due(now);
         crate::script_worker::tick_post(now);
+        crate::script_worker::tick_spawn(now);
         if app.reload.swap(false, Ordering::AcqRel) {
             reload_plugins();
         }
