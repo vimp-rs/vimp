@@ -17,6 +17,8 @@ pub mod frontend;
 #[cfg(windows)]
 pub mod fuelsync;
 #[cfg(windows)]
+pub mod grimesync;
+#[cfg(windows)]
 pub mod indoorsync;
 pub mod input;
 #[cfg(windows)]
