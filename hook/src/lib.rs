@@ -3,6 +3,8 @@ pub mod api;
 pub mod body;
 pub mod client;
 #[cfg(windows)]
+pub mod deformation;
+#[cfg(windows)]
 pub mod detour;
 pub mod exports;
 pub mod fiber;

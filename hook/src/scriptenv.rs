@@ -679,6 +679,14 @@ impl ScriptEnv for HookEnv {
         crate::vehicleshop::tuning_part_slot(item)
     }
 
+    fn get_deformation(&self, vehicle: Entity, out: &mut Vec<u8>) -> Option<String> {
+        crate::deformation::get_deformation(vehicle, out)
+    }
+
+    fn set_deformation(&self, vehicle: Entity, data: &[u8]) -> Option<String> {
+        crate::deformation::set_deformation(vehicle, data)
+    }
+
     fn voice_state(&self) -> Option<voice::State> {
         app().voice_state_now.lock().ok().and_then(|g| g.clone())
     }
@@ -1238,5 +1246,32 @@ mod tests {
         assert_eq!(env.tuning_part_slot(0), 0);
         assert_eq!(env.tuning_part_slot(0x1234), 0);
         crate::vehicleshop::reset_for_tests();
+    }
+
+    #[test]
+    fn deformation_provider_reports_unsupported_without_the_game() {
+        let _serial = crate::deformation::lock_tests();
+        crate::deformation::reset_for_tests();
+        let env = HookEnv::new(
+            "a:1".to_string(),
+            "n".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "0".to_string(),
+            true,
+            String::new(),
+        );
+        let vehicle = Entity { a: 1, b: 2 };
+        let mut out = vec![9u8];
+        assert_eq!(
+            env.get_deformation(vehicle, &mut out),
+            Some("unverified game build".to_string())
+        );
+        assert!(out.is_empty());
+        assert_eq!(
+            env.set_deformation(vehicle, &[1, 2, 3]),
+            Some("unverified game build".to_string())
+        );
+        crate::deformation::reset_for_tests();
     }
 }
