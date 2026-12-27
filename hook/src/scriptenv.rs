@@ -650,6 +650,14 @@ impl ScriptEnv for HookEnv {
         crate::script_worker::env_pool(kind)
     }
 
+    fn give_weapon(&self, ped: Entity, item: u32, ammo: u32) -> i32 {
+        crate::weaponsync::give_weapon(ped, item, ammo)
+    }
+
+    fn remove_weapon(&self, ped: Entity, item: u32) -> i32 {
+        crate::weaponsync::remove_weapon(ped, item)
+    }
+
     fn voice_state(&self) -> Option<voice::State> {
         app().voice_state_now.lock().ok().and_then(|g| g.clone())
     }
@@ -1146,5 +1154,25 @@ mod tests {
         assert_eq!(frames, 5);
         env.clear_bones("res-a");
         crate::playerbones::reset_for_tests();
+    }
+
+    #[test]
+    fn weapon_provider_reports_unsupported_without_the_game() {
+        crate::weaponsync::reset_for_tests();
+        let env = HookEnv::new(
+            "a:1".to_string(),
+            "n".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "0".to_string(),
+            true,
+            String::new(),
+        );
+        let other = Entity { a: 1, b: 2 };
+        assert_eq!(env.give_weapon(other, 0x2A, 30), -2);
+        assert_eq!(env.remove_weapon(other, 0x2A), -2);
+        assert_eq!(env.give_weapon(Entity::default(), 0, 0), -2);
+        assert_eq!(env.remove_weapon(Entity::default(), 0), -2);
+        crate::weaponsync::reset_for_tests();
     }
 }
