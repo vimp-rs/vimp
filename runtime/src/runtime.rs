@@ -427,6 +427,35 @@ impl ClientRuntime {
         Err(SendError::NotConnected)
     }
 
+    pub fn send_node(
+        &mut self,
+        net: u16,
+        node: u8,
+        version: u16,
+        data: &[u8],
+    ) -> Result<(), SendError> {
+        if self.net.is_closed() {
+            return Err(SendError::NotConnected);
+        }
+        if let Some(v3) = self.net.v3_mut() {
+            if v3.closed {
+                return Err(SendError::NotConnected);
+            }
+            if v3.features() & FEATURE_GAMEPLAY_V3 == 0 {
+                return Err(SendError::Unsupported);
+            }
+            return v3
+                .queue_item(Item::Node {
+                    net,
+                    node,
+                    version,
+                    data: data.to_vec(),
+                })
+                .map_err(|_| SendError::Unsupported);
+        }
+        Err(SendError::NotConnected)
+    }
+
     pub fn send_chat(&mut self, line: &str) -> Result<(), SendError> {
         self.send_blob(blob::KIND_CHAT, line.as_bytes())
     }
@@ -854,6 +883,25 @@ mod script_host_tests {
         let cleared = rt.join_progress(40);
         assert_eq!(cleared.resource_count, 0);
         assert_eq!(cleared.started_count, 0);
+    }
+
+    #[test]
+    fn send_node_requires_v3_and_queues_a_node_item() {
+        let mut rt = ClientRuntime::new(RuntimeConfig::new("Tester"));
+        assert!(matches!(
+            rt.send_node(7, 17, 1, &[1, 2, 3]),
+            Err(SendError::NotConnected)
+        ));
+        let probe = rt.tick(0, None);
+        assert_eq!(probe.len(), 1);
+        let hello = vimp_wire::server_inspect_hello(&probe[0], vimp_wire::KNOWN_FEATURES).unwrap();
+        let mut reply = Vec::new();
+        vimp_wire::encode_accept(9, 30, 5_000, rt.session(), hello.kind, &mut reply).unwrap();
+        assert!(rt.on_datagram(&reply, 10));
+        assert!(rt.net().is_v3());
+        let before = rt.net().reliable_pending();
+        assert!(rt.send_node(7, 17, 1, &[1, 2, 3]).is_ok());
+        assert_eq!(rt.net().reliable_pending(), before + 1);
     }
 
     #[test]

@@ -109,6 +109,7 @@ pub struct App {
     pub my_id: AtomicI32,
     pub input_taken: AtomicBool,
     pub script_out: Mutex<Vec<(u8, Vec<u8>)>>,
+    pub script_nodes: Mutex<Vec<(u16, u8, u16, Vec<u8>)>>,
     pub notices: Mutex<Vec<(String, String, u32)>>,
     pub net_pending: AtomicUsize,
     pub server_endpoint: Mutex<String>,
@@ -399,6 +400,7 @@ pub fn app() -> &'static App {
             my_id: AtomicI32::new(-1),
             input_taken: AtomicBool::new(false),
             script_out: Mutex::new(Vec::new()),
+            script_nodes: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             net_pending: AtomicUsize::new(0),
             server_endpoint: Mutex::new(String::new()),
@@ -638,6 +640,29 @@ fn flush_script_blobs(client: &mut ClientShell) {
     let runtime = client.link.runtime_mut();
     for (kind, body) in pending {
         let _ = runtime.send_blob(kind, &body);
+    }
+}
+
+static NODE_VERSION: AtomicU32 = AtomicU32::new(0);
+
+pub fn push_node(net: u16, node: u8, data: &[u8]) {
+    let version = NODE_VERSION.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u16;
+    if let Ok(mut q) = app().script_nodes.lock() {
+        q.push((net, node, version, data.to_vec()));
+    }
+}
+
+fn flush_script_nodes(client: &mut ClientShell) {
+    let pending: Vec<(u16, u8, u16, Vec<u8>)> = match app().script_nodes.lock() {
+        Ok(mut q) => std::mem::take(&mut *q),
+        Err(_) => return,
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let runtime = client.link.runtime_mut();
+    for (net, node, version, data) in pending {
+        let _ = runtime.send_node(net, node, version, &data);
     }
 }
 
@@ -906,6 +931,7 @@ fn tick_guarded(info: TickInfo) {
             let outcome = client.step(now, &mut env);
             quit |= outcome.quit;
             flush_script_blobs(&mut client);
+            flush_script_nodes(&mut client);
             sync_script_cache(app, &client, now);
             sync_script_voice(app, &client, now);
             if let Ok(mut profiler) = app.profiler.lock() {
@@ -1005,6 +1031,7 @@ fn tick_guarded(info: TickInfo) {
             pass_edges = pass;
         }
         flush_script_blobs(&mut client);
+        flush_script_nodes(&mut client);
         let logs = client.take_logs();
         for line in logs {
             crate::logf!("{line}");
@@ -1039,6 +1066,7 @@ fn tick_guarded(info: TickInfo) {
         crate::sign::left_server();
         crate::plate::left_server();
         crate::push_stage::reset();
+        crate::crimesync::reset();
     } else {
         crate::sign::on_server();
         crate::plate::on_server();
@@ -1050,6 +1078,7 @@ fn tick_guarded(info: TickInfo) {
         crate::script_worker::tick_post(now);
         crate::script_worker::tick_spawn(now);
         crate::push_stage::push_step(now);
+        crate::crimesync::step(now);
         if app.reload.swap(false, Ordering::AcqRel) {
             reload_plugins();
         }
