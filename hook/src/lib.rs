@@ -62,6 +62,8 @@ pub mod tuningsync;
 pub mod vehicleshop;
 #[cfg(windows)]
 pub mod weaponsync;
+#[cfg(windows)]
+pub mod worldsync;
 
 pub use api::{Entity, KeyboardHandler, Object, Ped, ScriptMain, Vehicle, Vector3, VhPad};
 pub use detour::{DetourError, RawDetour};
