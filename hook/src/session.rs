@@ -1104,6 +1104,7 @@ fn tick_guarded(info: TickInfo) {
         crate::towsync::reset();
         crate::emotesync::reset();
         crate::typingsync::reset();
+        crate::ridesync::reset();
     } else {
         crate::sign::on_server();
         crate::plate::on_server();
@@ -1122,6 +1123,7 @@ fn tick_guarded(info: TickInfo) {
         crate::typingsync::step(now);
         crate::emotesync::step(now);
         crate::towsync::step(now);
+        crate::ridesync::step(now);
         if app.reload.swap(false, Ordering::AcqRel) {
             reload_plugins();
         }

@@ -28,6 +28,7 @@ pub struct TryRemote {
     pub name: String,
     pub follow_standing: bool,
     pub follow_last_task: u64,
+    pub follow_last_issued: u64,
 }
 
 impl Default for TryRemote {
@@ -37,6 +38,7 @@ impl Default for TryRemote {
             name: String::new(),
             follow_standing: false,
             follow_last_task: 0,
+            follow_last_issued: 0,
         }
     }
 }
