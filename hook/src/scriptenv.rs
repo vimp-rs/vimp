@@ -3,7 +3,8 @@ use std::sync::Mutex;
 
 use vimp_client::pedactivity::{self, LocalPhone};
 use vimp_client::scripts::env::{
-    BodyControl, Entity, Remote, ScriptEnv, Shared as SharedEntity, WorldMarkerSpec,
+    BodyControl, Entity, Remote, ScriptEnv, Shared as SharedEntity, TuningEquipment, TuningSnapshot,
+    WorldMarkerSpec,
 };
 use vimp_client::script_env_core::LOGFILE_CUT;
 use vimp_client::voice;
@@ -658,6 +659,26 @@ impl ScriptEnv for HookEnv {
         crate::weaponsync::remove_weapon(ped, item)
     }
 
+    fn get_tuning(&self, vehicle: Entity, out: &mut TuningSnapshot) -> Option<String> {
+        crate::vehicleshop::get_tuning(vehicle, out)
+    }
+
+    fn restore_tuning(&self, vehicle: Entity, saved: &TuningEquipment) -> Option<String> {
+        crate::vehicleshop::restore_tuning(vehicle, saved)
+    }
+
+    fn get_tuning_slot(&self, vehicle: Entity, slot: u32, item: &mut u32) -> Option<String> {
+        crate::vehicleshop::get_tuning_slot(vehicle, slot, item)
+    }
+
+    fn set_tuning_part(&self, vehicle: Entity, slot: u32, item: u32) -> Option<String> {
+        crate::vehicleshop::set_tuning_part(vehicle, slot, item)
+    }
+
+    fn tuning_part_slot(&self, item: u32) -> u32 {
+        crate::vehicleshop::tuning_part_slot(item)
+    }
+
     fn voice_state(&self) -> Option<voice::State> {
         app().voice_state_now.lock().ok().and_then(|g| g.clone())
     }
@@ -1174,5 +1195,48 @@ mod tests {
         assert_eq!(env.give_weapon(Entity::default(), 0, 0), -2);
         assert_eq!(env.remove_weapon(Entity::default(), 0), -2);
         crate::weaponsync::reset_for_tests();
+    }
+
+    #[test]
+    fn tuning_provider_reports_unsupported_without_the_game() {
+        crate::vehicleshop::reset_for_tests();
+        let env = HookEnv::new(
+            "a:1".to_string(),
+            "n".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "0".to_string(),
+            true,
+            String::new(),
+        );
+        let vehicle = Entity { a: 1, b: 2 };
+        let mut out = TuningSnapshot::default();
+        assert_eq!(
+            env.get_tuning(vehicle, &mut out),
+            Some("unverified game build".to_string())
+        );
+        let saved = TuningEquipment {
+            model: 0x1234,
+            kit: 1,
+            preset: 2,
+            installed: vec![3],
+        };
+        assert_eq!(
+            env.restore_tuning(vehicle, &saved),
+            Some("unverified game build".to_string())
+        );
+        let mut item = 77;
+        assert_eq!(
+            env.get_tuning_slot(vehicle, 3, &mut item),
+            Some("unverified game build".to_string())
+        );
+        assert_eq!(item, 77);
+        assert_eq!(
+            env.set_tuning_part(vehicle, 3, 9),
+            Some("unverified game build".to_string())
+        );
+        assert_eq!(env.tuning_part_slot(0), 0);
+        assert_eq!(env.tuning_part_slot(0x1234), 0);
+        crate::vehicleshop::reset_for_tests();
     }
 }
