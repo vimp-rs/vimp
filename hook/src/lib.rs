@@ -21,6 +21,8 @@ pub mod pe;
 pub mod pause;
 #[cfg(windows)]
 pub mod pads;
+#[cfg(windows)]
+pub mod plate;
 pub mod plugin;
 #[cfg(windows)]
 pub mod presence;

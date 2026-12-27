@@ -487,6 +487,24 @@ impl ScriptEnv for HookEnv {
         )
     }
 
+    fn vehicle_plate(
+        &self,
+        vehicle: Entity,
+        text: &str,
+        actual: &mut String,
+        pending: &mut bool,
+    ) -> bool {
+        crate::plate::vehicle_plate(
+            NativeEntity {
+                a: vehicle.a,
+                b: vehicle.b,
+            },
+            text,
+            actual,
+            pending,
+        )
+    }
+
     fn set_body_shape(
         &self,
         ped: Entity,

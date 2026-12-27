@@ -1560,19 +1560,64 @@ pub fn tick_post(now: u64) {
 pub fn sync_remote_world(my_id: i32, world: &vimp_client::world::RemoteWorld) {
     let state = unsafe { &mut *worker().get() };
     state.world.my_id = my_id;
-    state.world.remotes.clear();
+    let previous = std::mem::take(&mut state.world.remotes);
+    state.world.net_owner.clear();
     state.remote_names.clear();
     for player in world.players() {
         state.remote_names.insert(player.net, player.name.clone());
+        state.world.net_owner.insert(player.net, player.owner);
+        let ped = previous.get(&player.net).map(|rm| rm.ped).unwrap_or(0);
         state.world.remotes.insert(
             player.net,
             script_world::WorldRemote {
-                ped: 0,
+                ped,
                 kind: player.kind,
                 spawned: player.spawned(),
                 left: false,
             },
         );
+    }
+}
+
+pub fn shared_vehicle_net(key: u64) -> Option<u16> {
+    if key == 0 {
+        return None;
+    }
+    let state = unsafe { &*worker().get() };
+    for mv in state.world.my_vehicles.values() {
+        if mv.entity == key && mv.net != 0 {
+            return Some(mv.net);
+        }
+    }
+    for sv in state.world.traffic.values() {
+        if sv.entity == key && sv.net != 0 {
+            return Some(sv.net);
+        }
+    }
+    for (&net, rm) in &state.world.remotes {
+        if rm.kind == vimp_client::wire::ENTITY_VEHICLE
+            && rm.spawned
+            && !rm.left
+            && rm.ped == key
+            && net < 0xFF00
+        {
+            return Some(net);
+        }
+    }
+    None
+}
+
+pub fn net_owner(net: u16) -> Option<u16> {
+    let state = unsafe { &*worker().get() };
+    state.world.net_owner.get(&net).copied()
+}
+
+pub fn world_my_id() -> u16 {
+    let state = unsafe { &*worker().get() };
+    if state.world.my_id >= 0 {
+        state.world.my_id as u16
+    } else {
+        0
     }
 }
 
@@ -2362,6 +2407,19 @@ mod tests {
         assert_eq!(state.remote_names.get(&9).map(String::as_str), Some("Ben"));
         let rm = state.world.remotes.get(&9).unwrap();
         assert_eq!((rm.kind, rm.ped, rm.spawned, rm.left), (vimp_client::wire::ENTITY_PLAYER, 0, false, false));
+        assert_eq!(state.world.net_owner.get(&9).copied(), Some(9));
+        assert_eq!(net_owner(9), Some(9));
+        assert_eq!(world_my_id(), 42);
+        state.world.traffic.insert(
+            77,
+            script_world::NetEntity {
+                entity: 500,
+                net: 77,
+            },
+        );
+        assert_eq!(shared_vehicle_net(500), Some(77));
+        assert_eq!(shared_vehicle_net(501), None);
+        state.world.traffic.clear();
         let remotes = env_remotes();
         assert_eq!(
             remotes,
@@ -2373,7 +2431,10 @@ mod tests {
         );
         sync_remote_world(-1, &vimp_client::world::RemoteWorld::new(5000));
         assert!(state.world.remotes.is_empty());
+        assert!(state.world.net_owner.is_empty());
         assert_eq!(state.world.my_id, -1);
+        assert_eq!(world_my_id(), 0);
+        assert_eq!(net_owner(9), None);
         assert!(state.remote_names.is_empty());
     }
     #[test]

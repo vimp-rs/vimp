@@ -1037,8 +1037,10 @@ fn tick_guarded(info: TickInfo) {
     }
     if offline {
         crate::sign::left_server();
+        crate::plate::left_server();
     } else {
         crate::sign::on_server();
+        crate::plate::on_server();
         if reload_key {
             request_reload();
         }
