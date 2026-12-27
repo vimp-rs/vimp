@@ -8,6 +8,8 @@ pub mod crimesync;
 pub mod deformation;
 #[cfg(windows)]
 pub mod detour;
+#[cfg(windows)]
+pub mod emotesync;
 pub mod exports;
 pub mod fiber;
 #[cfg(windows)]

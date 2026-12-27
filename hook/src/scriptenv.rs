@@ -598,6 +598,22 @@ impl ScriptEnv for HookEnv {
         key != 0 && crate::script_worker::env_ped_takes_orders(key)
     }
 
+    fn play_ped_anim(
+        &self,
+        ped: Entity,
+        dict: u32,
+        clip: u32,
+        duration_ms: i32,
+    ) -> Option<String> {
+        let key = crate::script_worker::key_of(ped);
+        if key != 0 && key == crate::script_worker::player_ped_key() {
+            return crate::emotesync::play(dict, clip, duration_ms)
+                .err()
+                .map(str::to_string);
+        }
+        Some("not available".to_string())
+    }
+
     fn ask_object(
         &self,
         model: u64,

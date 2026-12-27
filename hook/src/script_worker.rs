@@ -2031,6 +2031,7 @@ pub fn sync_remote_world_with<B: WorkerBackend>(
         out
     };
     for (net, name) in gone {
+        crate::emotesync::forget(net);
         host.backend.log(&format!("entity {} ({}) gone", net, name));
     }
     write_back_world_remotes(raw);
@@ -2130,6 +2131,7 @@ pub fn remotes_tick<B: WorkerBackend>(host: &mut WorkerHost<'_, B>, now: u64) {
             st.stale_since.remove(&net);
             st.remote_names.remove(&net);
         }
+        crate::emotesync::forget(net);
     }
     let mut copies: BTreeMap<u16, spawn_order::CopyRemote> = unsafe {
         (*raw)
@@ -2252,6 +2254,14 @@ fn with_host<R>(f: impl FnOnce(&mut WorkerHost<'_, ProdBackend>, *mut WorkerHost
 
 pub fn key_of(entity: EnvEntity) -> u64 {
     with_host(|host, _| host.intern(Entity { a: entity.a, b: entity.b }))
+}
+
+pub fn ped_id_of(key: u64) -> u32 {
+    with_host(|host, _| host.ped_id(key))
+}
+
+pub fn player_ped_key() -> u64 {
+    with_host(|host, _| host.player_ped_key())
 }
 
 pub fn entity_of(key: u64) -> EnvEntity {
