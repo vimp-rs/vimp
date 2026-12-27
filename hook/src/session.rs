@@ -85,6 +85,7 @@ pub struct App {
     pub presence: Mutex<vimp_client::discord_presence::Mailbox>,
     pub markers: Mutex<vimp_client::script_env_marker::EnvMarkerState>,
     pub slowmo: Mutex<vimp_client::slowmo::State>,
+    pub signtext: Mutex<vimp_client::signtext::State>,
     pub profiler: Mutex<Profiler>,
     pub voice: VoiceHost,
     pub scripts: ScriptRegistry,
@@ -374,6 +375,7 @@ pub fn app() -> &'static App {
             presence: Mutex::new(vimp_client::discord_presence::Mailbox::new()),
             markers: Mutex::new(vimp_client::script_env_marker::EnvMarkerState::default()),
             slowmo: Mutex::new(vimp_client::slowmo::State::new()),
+            signtext: Mutex::new(vimp_client::signtext::State::new()),
             profiler: Mutex::new(Profiler::new()),
             voice: VoiceHost::new(),
             scripts: ScriptRegistry::new(),
@@ -1033,7 +1035,10 @@ fn tick_guarded(info: TickInfo) {
             }
         }
     }
-    if !offline {
+    if offline {
+        crate::sign::left_server();
+    } else {
+        crate::sign::on_server();
         if reload_key {
             request_reload();
         }

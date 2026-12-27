@@ -476,6 +476,17 @@ impl ScriptEnv for HookEnv {
         crate::script_worker::env_vehicle_jobs_resource_stopped(resource);
     }
 
+    fn vehicle_sign(&self, vehicle: Entity, text: &str, actual: &mut String) -> bool {
+        crate::sign::vehicle_sign(
+            NativeEntity {
+                a: vehicle.a,
+                b: vehicle.b,
+            },
+            text,
+            actual,
+        )
+    }
+
     fn ask_ped(&self, resource: &str, model: u64, x: f32, y: f32, z: f32, heading: f32) -> i32 {
         crate::script_worker::env_ask_ped(resource, model, x, y, z, heading)
     }
@@ -950,6 +961,9 @@ mod tests {
         env.peds_resource_stopped("test-res-hookenv-ped");
         env.vehicle_jobs_resource_stopped("test-res-hookenv-car");
         env.map_unload("test-res-hookenv-map");
+        let mut actual = String::new();
+        assert!(!env.vehicle_sign(Entity::default(), "AB", &mut actual));
+        assert!(actual.is_empty());
         assert!(env.networked().is_empty());
         assert!(env.pool(2).is_empty());
     }

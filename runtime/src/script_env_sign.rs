@@ -318,6 +318,22 @@ pub fn vehicle_sign<H: Host>(
     true
 }
 
+pub fn reset<H: Host>(state: &mut State, host: &mut H) -> usize {
+    let mut back = 0usize;
+    for item in state.items.iter_mut() {
+        let own = item.own.text();
+        if item.text != own && set_text(host, item, item.own) {
+            item.used = 0;
+            back += 1;
+        }
+    }
+    if back != 0 {
+        host.log(format!("signs: {} texts put back", back));
+    }
+    state.worn.clear();
+    back
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,6 +530,29 @@ mod tests {
         assert_eq!(actual, "AB1");
         assert_eq!(h.fits, vec![(VEHICLE, HASH)]);
         assert_eq!(h.take_offs, vec![(VEHICLE, 0x99)]);
+    }
+
+    #[test]
+    fn reset_writes_every_borrowed_text_back_and_logs_once() {
+        let mut h = Mock::new();
+        let mut st = State::new();
+        let mut actual = String::new();
+        assert!(vehicle_sign(&mut st, &mut h, VEHICLE, "AB1", &mut actual));
+        assert_eq!(h.string_at(STRING_AT), Short::of(b"AB1"));
+        assert_eq!(reset(&mut st, &mut h), 1);
+        assert_eq!(h.string_at(STRING_AT), Short::of(b"AB"));
+        assert_eq!(st.items[0].text, b"AB");
+        assert_eq!(st.items[0].used, 0);
+        assert!(st.worn.is_empty());
+        assert_eq!(
+            h.logs,
+            vec![
+                "signs: 1 numbers in the game's list",
+                "signs: 1 texts put back"
+            ]
+        );
+        assert_eq!(reset(&mut st, &mut h), 0);
+        assert_eq!(h.logs.len(), 2);
     }
 
     #[test]
