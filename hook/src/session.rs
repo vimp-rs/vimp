@@ -110,6 +110,7 @@ pub struct App {
     pub input_taken: AtomicBool,
     pub script_out: Mutex<Vec<(u8, Vec<u8>)>>,
     pub script_nodes: Mutex<Vec<(u16, u8, u16, Vec<u8>)>>,
+    pub script_claims: Mutex<Vec<(u16, u8)>>,
     pub notices: Mutex<Vec<(String, String, u32)>>,
     pub net_pending: AtomicUsize,
     pub server_endpoint: Mutex<String>,
@@ -401,6 +402,7 @@ pub fn app() -> &'static App {
             input_taken: AtomicBool::new(false),
             script_out: Mutex::new(Vec::new()),
             script_nodes: Mutex::new(Vec::new()),
+            script_claims: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             net_pending: AtomicUsize::new(0),
             server_endpoint: Mutex::new(String::new()),
@@ -670,6 +672,26 @@ fn flush_script_nodes(client: &mut ClientShell) {
     }
 }
 
+pub fn push_claim(local: u16, entity_kind: u8) {
+    if let Ok(mut q) = app().script_claims.lock() {
+        q.push((local, entity_kind));
+    }
+}
+
+fn flush_script_claims(client: &mut ClientShell) {
+    let pending: Vec<(u16, u8)> = match app().script_claims.lock() {
+        Ok(mut q) => std::mem::take(&mut *q),
+        Err(_) => return,
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let runtime = client.link.runtime_mut();
+    for (local, entity_kind) in pending {
+        let _ = runtime.send_claim(local, entity_kind);
+    }
+}
+
 fn sync_script_cache(app: &App, client: &ClientShell, now: u64) {
     let runtime = client.link.runtime();
     app.net_pending
@@ -936,6 +958,7 @@ fn tick_guarded(info: TickInfo) {
             quit |= outcome.quit;
             flush_script_blobs(&mut client);
             flush_script_nodes(&mut client);
+            flush_script_claims(&mut client);
             sync_script_cache(app, &client, now);
             sync_script_voice(app, &client, now);
             if let Ok(mut profiler) = app.profiler.lock() {
@@ -1036,6 +1059,7 @@ fn tick_guarded(info: TickInfo) {
         }
         flush_script_blobs(&mut client);
         flush_script_nodes(&mut client);
+        flush_script_claims(&mut client);
         let logs = client.take_logs();
         for line in logs {
             crate::logf!("{line}");
@@ -1074,6 +1098,7 @@ fn tick_guarded(info: TickInfo) {
         crate::fuelsync::reset();
         crate::indoorsync::reset();
         crate::worldsync::reset();
+        crate::towsync::reset();
     } else {
         crate::sign::on_server();
         crate::plate::on_server();
@@ -1089,6 +1114,7 @@ fn tick_guarded(info: TickInfo) {
         crate::fuelsync::step(now);
         crate::indoorsync::step(now);
         crate::worldsync::step(now);
+        crate::towsync::step(now);
         if app.reload.swap(false, Ordering::AcqRel) {
             reload_plugins();
         }

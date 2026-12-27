@@ -456,6 +456,27 @@ impl ClientRuntime {
         Err(SendError::NotConnected)
     }
 
+    pub fn send_claim(&mut self, local: u16, entity_kind: u8) -> Result<(), SendError> {
+        if self.net.is_closed() {
+            return Err(SendError::NotConnected);
+        }
+        if let Some(v3) = self.net.v3_mut() {
+            if v3.closed {
+                return Err(SendError::NotConnected);
+            }
+            if v3.features() & FEATURE_GAMEPLAY_V3 == 0 {
+                return Err(SendError::Unsupported);
+            }
+            return v3
+                .queue_item(Item::Claim {
+                    local,
+                    kind: entity_kind,
+                })
+                .map_err(|_| SendError::Unsupported);
+        }
+        Err(SendError::NotConnected)
+    }
+
     pub fn send_chat(&mut self, line: &str) -> Result<(), SendError> {
         self.send_blob(blob::KIND_CHAT, line.as_bytes())
     }
@@ -901,6 +922,25 @@ mod script_host_tests {
         assert!(rt.net().is_v3());
         let before = rt.net().reliable_pending();
         assert!(rt.send_node(7, 17, 1, &[1, 2, 3]).is_ok());
+        assert_eq!(rt.net().reliable_pending(), before + 1);
+    }
+
+    #[test]
+    fn send_claim_requires_v3_and_queues_a_claim_item() {
+        let mut rt = ClientRuntime::new(RuntimeConfig::new("Tester"));
+        assert!(matches!(
+            rt.send_claim(3, 2),
+            Err(SendError::NotConnected)
+        ));
+        let probe = rt.tick(0, None);
+        assert_eq!(probe.len(), 1);
+        let hello = vimp_wire::server_inspect_hello(&probe[0], vimp_wire::KNOWN_FEATURES).unwrap();
+        let mut reply = Vec::new();
+        vimp_wire::encode_accept(9, 30, 5_000, rt.session(), hello.kind, &mut reply).unwrap();
+        assert!(rt.on_datagram(&reply, 10));
+        assert!(rt.net().is_v3());
+        let before = rt.net().reliable_pending();
+        assert!(rt.send_claim(3, 2).is_ok());
         assert_eq!(rt.net().reliable_pending(), before + 1);
     }
 

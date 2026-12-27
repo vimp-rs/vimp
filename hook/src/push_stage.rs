@@ -477,6 +477,10 @@ pub fn reset() {
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+pub fn srv_pushes() -> bool {
+    with_state(|state| state.blobs.srv_pushes)
+}
+
 pub fn vehicle_for(net: u16) -> u64 {
     with_state(|state| {
         let PushState {
