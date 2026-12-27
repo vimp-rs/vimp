@@ -557,6 +557,24 @@ impl ScriptEnv for HookEnv {
         crate::body::resource_stopped(resource);
     }
 
+    fn scan_bones(&self, resource: &str, scan: &mut vimp_client::scripts::env::BoneScan) -> u32 {
+        crate::playerbones::scan_bones(resource, scan)
+    }
+
+    fn preview_bones(
+        &self,
+        resource: &str,
+        token: u32,
+        batch: &vimp_client::scripts::env::BoneBatch,
+        frames: &mut u32,
+    ) -> bool {
+        crate::playerbones::preview_bones(resource, token, batch, frames)
+    }
+
+    fn clear_bones(&self, resource: &str) {
+        crate::playerbones::clear_bones(resource);
+    }
+
     fn ask_ped(&self, resource: &str, model: u64, x: f32, y: f32, z: f32, heading: f32) -> i32 {
         crate::script_worker::env_ask_ped(resource, model, x, y, z, heading)
     }
@@ -1096,5 +1114,37 @@ mod tests {
         assert_eq!(env.reset_body(ped), Some("unsupported".to_string()));
         env.body_resource_stopped("res-a");
         crate::body::reset_for_tests();
+    }
+
+    #[test]
+    fn bone_provider_reports_unsupported_without_the_game() {
+        crate::playerbones::reset_for_tests();
+        let env = HookEnv::new(
+            "a:1".to_string(),
+            "n".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "0".to_string(),
+            true,
+            String::new(),
+        );
+        let mut scan = vimp_client::scripts::env::BoneScan {
+            tag_count: 2,
+            tags: vec![10, 11],
+            ..Default::default()
+        };
+        assert_eq!(env.scan_bones("res-a", &mut scan), 0);
+        assert_eq!(scan.count, 0);
+        assert_eq!(scan.tags, vec![10, 11]);
+        assert!(scan.bones.is_empty());
+        let batch = vimp_client::scripts::env::BoneBatch {
+            count: 0,
+            rows: Vec::new(),
+        };
+        let mut frames = 5;
+        assert!(!env.preview_bones("res-a", 1, &batch, &mut frames));
+        assert_eq!(frames, 5);
+        env.clear_bones("res-a");
+        crate::playerbones::reset_for_tests();
     }
 }

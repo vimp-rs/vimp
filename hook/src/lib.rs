@@ -23,6 +23,8 @@ pub mod pause;
 pub mod pads;
 #[cfg(windows)]
 pub mod plate;
+#[cfg(windows)]
+pub mod playerbones;
 pub mod plugin;
 #[cfg(windows)]
 pub mod presence;

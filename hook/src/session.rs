@@ -1051,6 +1051,7 @@ fn tick_guarded(info: TickInfo) {
             reload_plugins();
         }
     }
+    crate::playerbones::tick();
     crate::body::step(now);
     let end_now = unsafe { GetTickCount64() };
     render_frame(app, end_now);
