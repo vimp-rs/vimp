@@ -1049,6 +1049,7 @@ fn tick_guarded(info: TickInfo) {
             reload_plugins();
         }
     }
+    crate::body::step(now);
     let end_now = unsafe { GetTickCount64() };
     render_frame(app, end_now);
     input::end_frame(&app.block);

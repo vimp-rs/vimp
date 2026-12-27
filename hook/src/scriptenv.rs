@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use vimp_client::pedactivity::{self, LocalPhone};
 use vimp_client::scripts::env::{
-    Entity, Remote, ScriptEnv, Shared as SharedEntity, WorldMarkerSpec,
+    BodyControl, Entity, Remote, ScriptEnv, Shared as SharedEntity, WorldMarkerSpec,
 };
 use vimp_client::script_env_core::LOGFILE_CUT;
 use vimp_client::voice;
@@ -485,6 +485,58 @@ impl ScriptEnv for HookEnv {
             text,
             actual,
         )
+    }
+
+    fn set_body_shape(
+        &self,
+        ped: Entity,
+        offsets: &[BodyControl],
+        resource: &str,
+    ) -> Option<String> {
+        let asked: Vec<vimp_client::bodyshape::Control> = offsets
+            .iter()
+            .map(|c| vimp_client::bodyshape::Control {
+                id: c.id,
+                value: c.value,
+            })
+            .collect();
+        crate::body::set_shape(ped.a, ped.b, &asked, resource)
+            .err()
+            .map(str::to_string)
+    }
+
+    fn body_shape(&self, ped: Entity, offsets: &mut Vec<BodyControl>) -> bool {
+        let mut rows = Vec::new();
+        let ok = crate::body::shape(ped.a, ped.b, &mut rows);
+        offsets.extend(rows.into_iter().map(|c| BodyControl {
+            id: c.id,
+            value: c.value,
+        }));
+        ok
+    }
+
+    fn body_controls(&self, ped: Entity, own: &mut Vec<BodyControl>) -> Option<String> {
+        let mut rows = Vec::new();
+        let why = crate::body::controls(ped.a, ped.b, &mut rows);
+        own.extend(rows.into_iter().map(|c| BodyControl {
+            id: c.id,
+            value: c.value,
+        }));
+        why.err().map(str::to_string)
+    }
+
+    fn set_body_scale(&self, ped: Entity, scale: f32, resource: &str) -> Option<String> {
+        crate::body::set_scale(ped.a, ped.b, scale, resource)
+            .err()
+            .map(str::to_string)
+    }
+
+    fn reset_body(&self, ped: Entity) -> Option<String> {
+        crate::body::reset(ped.a, ped.b).err().map(str::to_string)
+    }
+
+    fn body_resource_stopped(&self, resource: &str) {
+        crate::body::resource_stopped(resource);
     }
 
     fn ask_ped(&self, resource: &str, model: u64, x: f32, y: f32, z: f32, heading: f32) -> i32 {
@@ -991,5 +1043,40 @@ mod tests {
         assert!(!env.is_idle_cam_enabled());
         assert_eq!(app().slowmo.lock().unwrap().idle_cam_owner, "");
         *app().slowmo.lock().unwrap() = vimp_client::slowmo::State::new();
+    }
+
+    #[test]
+    fn body_provider_reports_unsupported_without_the_game_and_forwards_resource_stop() {
+        crate::body::reset_for_tests();
+        let env = HookEnv::new(
+            "a:1".to_string(),
+            "n".to_string(),
+            "C:\\vimp\\".to_string(),
+            false,
+            "0".to_string(),
+            true,
+            String::new(),
+        );
+        let ped = Entity { a: 1, b: 2 };
+        let mut out = Vec::new();
+        assert!(!env.body_shape(ped, &mut out));
+        assert!(out.is_empty());
+        let offsets = [BodyControl { id: 7, value: 0.5 }];
+        assert_eq!(
+            env.set_body_shape(ped, &offsets, "res-a"),
+            Some("unsupported".to_string())
+        );
+        assert_eq!(
+            env.body_controls(ped, &mut out),
+            Some("unsupported".to_string())
+        );
+        assert!(out.is_empty());
+        assert_eq!(
+            env.set_body_scale(ped, 1.05, "res-a"),
+            Some("unsupported".to_string())
+        );
+        assert_eq!(env.reset_body(ped), Some("unsupported".to_string()));
+        env.body_resource_stopped("res-a");
+        crate::body::reset_for_tests();
     }
 }
